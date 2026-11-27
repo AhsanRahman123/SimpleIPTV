@@ -1,6 +1,7 @@
 package com.ahad.simpleiptv
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
@@ -18,10 +19,12 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.ArrayAdapter
+import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
@@ -43,7 +46,14 @@ class MainActivity : Activity() {
 
     companion object {
         const val REMOTE_LIST_URL = "https://raw.githubusercontent.com/AhsanRahman123/SimpleIPTV/main/channels.m3u"
-        val GROUP_ORDER = listOf("Favourites", "Bangladesh", "India")
+        // Categories are TYPES now (v2.1.4), not countries. A category with
+        // no channels in the current list simply does not appear.
+        val GROUP_ORDER = listOf("Favourites", "News", "Entertainment", "Movies", "Sports", "Islamic", "Music")
+        // Typing this 4-digit sequence during fullscreen viewing opens the
+        // hidden Settings screen (remapping). It never jumps to a channel.
+        const val SETTINGS_CODE = "7612"
+        // Digit-entry window: a jump commits 2 s after the LAST digit.
+        const val DIGIT_WINDOW_MS = 2000L
     }
 
     private var channels = mutableListOf<Channel>()
@@ -79,12 +89,35 @@ class MainActivity : Activity() {
     private var digitBuffer = ""
     private var networkDown = false
 
+    // ---------- Hidden settings / remapping ----------
+    // Saved shortcuts: digit sequence -> channel NAME (keyed by name so a
+    // channel-list update that reorders channels never breaks them; a
+    // shortcut whose channel disappears is silently inactive).
+    private var shortcuts: LinkedHashMap<String, String> = linkedMapOf()
+    private lateinit var settingsPanel: LinearLayout
+    private lateinit var settingsRowsBox: LinearLayout
+    private lateinit var settingsStatus: TextView
+    private var settingsVisible = false
+
+    private data class ShortcutRow(var number: String, var channelName: String?)
+    private var editRows = mutableListOf<ShortcutRow>()
+    private var rowNumViews = mutableListOf<TextView>()
+
+    // Phone settings access: long-press (~3 s) on the list's category title.
+    private val codePadRunnable = Runnable {
+        if (listVisible && !settingsVisible) {
+            hideList()
+            showCodePad()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
 
         favourites = (prefs.getStringSet("favs", emptySet()) ?: emptySet()).toMutableSet()
+        loadShortcuts()
 
         channels = loadBestLocalList()
         buildUi()
@@ -264,6 +297,20 @@ class MainActivity : Activity() {
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setPadding(dp(8), 0, dp(8), 0)
+            // Hidden phone route into Settings: hold the category title for
+            // ~3 s -> numeric keypad -> type the settings code. Nothing on
+            // screen hints at it, so it can't be stumbled into by accident.
+            setOnTouchListener { _, ev ->
+                when (ev.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        handler.removeCallbacks(codePadRunnable)
+                        handler.postDelayed(codePadRunnable, 3000)
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                        handler.removeCallbacks(codePadRunnable)
+                }
+                false
+            }
         }
         headerRow.addView(groupTitle, LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -331,6 +378,8 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         root.addView(panel, FrameLayout.LayoutParams(dp(560), ViewGroup.LayoutParams.MATCH_PARENT))
 
+        buildSettingsPanel(root)
+
         setContentView(root)
 
         val gestures = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
@@ -355,6 +404,293 @@ class MainActivity : Activity() {
         playerView.setOnTouchListener { _, ev -> gestures.onTouchEvent(ev); true }
     }
 
+    // ---------- Hidden settings (remapping) ----------
+
+    private fun settingsBtn(text: String): TextView {
+        val bg = android.graphics.drawable.StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused),
+                ColorDrawable(Color.parseColor("#42A5F5")))
+            addState(intArrayOf(android.R.attr.state_pressed),
+                ColorDrawable(Color.parseColor("#42A5F5")))
+            addState(intArrayOf(), ColorDrawable(Color.parseColor("#2A3646")))
+        }
+        return TextView(this).apply {
+            this.text = text
+            setTextColor(Color.WHITE)
+            textSize = 24f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = bg
+            isFocusable = true
+            isClickable = true
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+    }
+
+    private fun buildSettingsPanel(root: FrameLayout) {
+        settingsPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#F212171F"))
+            setPadding(dp(18), dp(18), dp(18), dp(18))
+            visibility = View.GONE
+        }
+        val title = TextView(this).apply {
+            text = "Settings — Remote Shortcuts"
+            setTextColor(Color.parseColor("#FFD54F"))
+            textSize = 28f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, 0, dp(4))
+        }
+        settingsPanel.addView(title)
+        val hint = TextView(this).apply {
+            text = "Give a channel a number. Pressing that number while watching jumps straight to it."
+            setTextColor(Color.parseColor("#8A94A6"))
+            textSize = 16f
+            setPadding(0, 0, 0, dp(10))
+        }
+        settingsPanel.addView(hint)
+
+        settingsRowsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(this).apply { addView(settingsRowsBox) }
+        settingsPanel.addView(scroll, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        settingsStatus = TextView(this).apply {
+            setTextColor(Color.parseColor("#FF8A80"))
+            textSize = 19f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, dp(8), 0, dp(4))
+        }
+        settingsPanel.addView(settingsStatus)
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, 0)
+        }
+        val addBtn = settingsBtn("＋ Add shortcut")
+        addBtn.setOnClickListener {
+            editRows.add(ShortcutRow("", null))
+            rebuildSettingsRows()
+            rowNumViews.lastOrNull()?.requestFocus()
+        }
+        btnRow.addView(addBtn, LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+        val saveBtn = settingsBtn("Save")
+        saveBtn.setOnClickListener { saveSettings() }
+        btnRow.addView(saveBtn, LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+        val cancelBtn = settingsBtn("Cancel")
+        cancelBtn.setOnClickListener { closeSettings() }
+        btnRow.addView(cancelBtn, LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        settingsPanel.addView(btnRow)
+
+        root.addView(settingsPanel, FrameLayout.LayoutParams(
+            dp(660), ViewGroup.LayoutParams.MATCH_PARENT))
+    }
+
+    private fun loadShortcuts() {
+        shortcuts.clear()
+        val raw = prefs.getString("shortcuts_v1", "") ?: ""
+        for (line in raw.lines()) {
+            val parts = line.split("|", limit = 2)
+            if (parts.size == 2 && parts[0].isNotBlank() && parts[1].isNotBlank()) {
+                shortcuts[parts[0].trim()] = parts[1].trim()
+            }
+        }
+    }
+
+    private fun persistShortcuts() {
+        val raw = shortcuts.entries.joinToString("\n") { "${it.key}|${it.value}" }
+        prefs.edit().putString("shortcuts_v1", raw).apply()
+    }
+
+    private fun openSettings() {
+        if (listVisible) hideList()
+        editRows = shortcuts.entries
+            .sortedWith(compareBy { it.key.toIntOrNull() ?: Int.MAX_VALUE })
+            .map { ShortcutRow(it.key, it.value) }
+            .toMutableList()
+        if (editRows.isEmpty()) editRows.add(ShortcutRow("", null))
+        settingsStatus.text = ""
+        rebuildSettingsRows()
+        settingsVisible = true
+        settingsPanel.visibility = View.VISIBLE
+        rowNumViews.firstOrNull()?.requestFocus()
+    }
+
+    // Back / Cancel leave WITHOUT saving: the editor only ever works on a
+    // copy (editRows); prefs are written solely by Save.
+    private fun closeSettings() {
+        settingsVisible = false
+        settingsPanel.visibility = View.GONE
+        playerView.requestFocus()
+    }
+
+    private fun rebuildSettingsRows() {
+        settingsRowsBox.removeAllViews()
+        rowNumViews.clear()
+        for (row in editRows) {
+            val line = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(5), 0, dp(5))
+            }
+            val numView = settingsBtn(if (row.number.isEmpty()) "Number…" else row.number)
+            numView.setOnClickListener {
+                showNumberPad("Shortcut number", row.number, 0) { newNum ->
+                    if (newNum.isNotEmpty() &&
+                        editRows.any { it !== row && it.number == newNum }) {
+                        settingsStatus.text = "Number $newNum is already used by another shortcut."
+                    } else {
+                        row.number = newNum
+                        settingsStatus.text = ""
+                        rebuildSettingsRows()
+                    }
+                }
+            }
+            line.addView(numView, LinearLayout.LayoutParams(dp(170),
+                ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(8) })
+            rowNumViews.add(numView)
+
+            val chanView = settingsBtn(row.channelName ?: "Choose channel…")
+            chanView.setOnClickListener { showChannelPicker(row) }
+            line.addView(chanView, LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+
+            val rmView = settingsBtn("✕")
+            rmView.contentDescription = "Remove this shortcut"
+            rmView.setOnClickListener {
+                editRows.remove(row)
+                rebuildSettingsRows()
+            }
+            line.addView(rmView, LinearLayout.LayoutParams(dp(64),
+                ViewGroup.LayoutParams.WRAP_CONTENT))
+            settingsRowsBox.addView(line)
+        }
+    }
+
+    private fun showChannelPicker(row: ShortcutRow) {
+        // A channel assigned in ANOTHER row is not offered here at all, so
+        // the same channel can never be picked twice.
+        val usedByOthers = editRows.filter { it !== row }
+            .mapNotNull { it.channelName }.toSet()
+        val available = channels.map { it.name }
+            .filter { it == row.channelName || !usedByOthers.contains(it) }
+        if (available.isEmpty()) {
+            settingsStatus.text = "No channels left to assign."
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Choose channel")
+            .setItems(available.toTypedArray()) { d, which ->
+                row.channelName = available[which]
+                settingsStatus.text = ""
+                rebuildSettingsRows()
+                d.dismiss()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun saveSettings() {
+        val filled = editRows.filter { it.number.isNotEmpty() || it.channelName != null }
+        for (row in filled) {
+            if (row.number.isEmpty() || row.channelName == null) {
+                settingsStatus.text = "Every shortcut needs both a number and a channel."
+                return
+            }
+        }
+        val dupNum = filled.groupBy { it.number }.entries.firstOrNull { it.value.size > 1 }?.key
+        if (dupNum != null) {
+            settingsStatus.text = "Number $dupNum is used more than once."
+            return
+        }
+        val dupChan = filled.groupBy { it.channelName }.entries.firstOrNull { it.value.size > 1 }?.key
+        if (dupChan != null) {
+            settingsStatus.text = "$dupChan is assigned more than once."
+            return
+        }
+        shortcuts.clear()
+        for (row in filled) shortcuts[row.number] = row.channelName!!
+        persistShortcuts()
+        closeSettings()
+        showOsd("Shortcuts saved")
+    }
+
+    // Numeric keypad dialog, two modes:
+    //  - autoSubmitLen > 0 (settings-code entry): fires onDone the moment
+    //    that many digits are typed; no OK button needed.
+    //  - autoSubmitLen = 0 (editing a shortcut number): OK confirms.
+    // Used by touch (tap) and by remote (D-pad + OK on the focused button).
+    private fun showNumberPad(title: String, initial: String, autoSubmitLen: Int,
+                              onDone: (String) -> Unit) {
+        var buf = initial
+        val display = TextView(this).apply {
+            text = if (buf.isEmpty()) "____" else buf
+            setTextColor(Color.WHITE)
+            textSize = 38f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(14), dp(10), dp(14))
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            addView(display)
+        }
+        var dlg: AlertDialog? = null
+        fun refresh() { display.text = if (buf.isEmpty()) "____" else buf }
+        fun digit(d: String) {
+            if (buf.length >= 6) return
+            buf += d
+            refresh()
+            if (autoSubmitLen > 0 && buf.length >= autoSubmitLen) {
+                val done = buf
+                dlg?.dismiss()
+                onDone(done)
+            }
+        }
+        val rows = listOf(
+            listOf("1", "2", "3"), listOf("4", "5", "6"),
+            listOf("7", "8", "9"), listOf("Clear", "0", "⌫"))
+        for (r in rows) {
+            val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (label in r) {
+                val b = Button(this).apply {
+                    text = label
+                    textSize = 24f
+                    setOnClickListener {
+                        when (label) {
+                            "Clear" -> { buf = ""; refresh() }
+                            "⌫" -> { if (buf.isNotEmpty()) buf = buf.dropLast(1); refresh() }
+                            else -> digit(label)
+                        }
+                    }
+                }
+                line.addView(b, LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    leftMargin = dp(3); rightMargin = dp(3); topMargin = dp(3); bottomMargin = dp(3)
+                })
+            }
+            box.addView(line)
+        }
+        val builder = AlertDialog.Builder(this).setTitle(title).setView(box)
+            .setNegativeButton("Cancel", null)
+        if (autoSubmitLen == 0) {
+            builder.setPositiveButton("OK") { _, _ -> onDone(buf) }
+        }
+        dlg = builder.create()
+        dlg.show()
+    }
+
+    private fun showCodePad() {
+        showNumberPad("Enter settings code", "", 4) { code ->
+            // Wrong code: the pad has already closed and nothing happens.
+            if (code == SETTINGS_CODE) openSettings()
+        }
+    }
+
     // ---------- List / groups ----------
 
     private fun availableGroups(): List<String> {
@@ -371,8 +707,8 @@ class MainActivity : Activity() {
         if (channels.isEmpty()) return
         listVisible = true
         // The list opens where the viewer currently is: the category of the
-        // channel playing right now (its Bangladesh/India group in the main
-        // ordering), with that channel selected and scrolled into view.
+        // channel playing right now (its type group in the main ordering),
+        // with that channel selected and scrolled into view.
         // Being a favourite does NOT pull the list to the Favourites section
         // (that was v2.1 behaviour and it annoyed Pranto while zapping —
         // every reopen dumped him back on Favourites). Favourites stays one
@@ -445,6 +781,13 @@ class MainActivity : Activity() {
     private fun playChannel(index: Int, urlIdx: Int) {
         val ch = channels.getOrNull(index) ?: return
         if (ch.urls.isEmpty()) { advanceAfterFailure(); return }
+        // any pending digit entry is finished once a channel starts
+        handler.removeCallbacks(commitDigits)
+        if (digitBuffer.isNotEmpty()) {
+            digitBuffer = ""
+            handler.removeCallbacks(osdHide)
+            osdView.visibility = View.GONE
+        }
         currentIndex = index
         currentUrlIdx = urlIdx.coerceIn(0, ch.urls.size - 1)
         // changing channel always clears a pause
@@ -587,14 +930,51 @@ class MainActivity : Activity() {
 
     // ---------- Keys ----------
 
-    private val digitJump = Runnable {
-        val n = digitBuffer.toIntOrNull()
+    private val commitDigits = Runnable { commitDigitBuffer() }
+
+    // One commit path for every digit sequence, in priority order:
+    //  (1) the settings code 7612 -> open Settings (never a channel jump)
+    //  (2) a saved shortcut number -> its assigned channel
+    //  (3) a valid channel-list position -> that channel
+    //  (4) anything else -> ignored, nothing happens
+    private fun commitDigitBuffer() {
+        val seq = digitBuffer
         digitBuffer = ""
+        handler.removeCallbacks(commitDigits)
+        handler.removeCallbacks(osdHide)
+        osdView.visibility = View.GONE
+        if (seq.isEmpty()) return
+        if (seq == SETTINGS_CODE) { openSettings(); return }
+        val targetName = shortcuts[seq]
+        if (targetName != null) {
+            val idx = channels.indexOfFirst { it.name == targetName }
+            if (idx >= 0) { playChannel(idx, 0); return }
+            // channel no longer in the list: shortcut is inactive, fall
+            // through to the plain position jump below
+        }
+        val n = seq.toIntOrNull()
         if (n != null && n in 1..channels.size) playChannel(n - 1, 0)
+    }
+
+    private fun cancelDigitBuffer() {
+        digitBuffer = ""
+        handler.removeCallbacks(commitDigits)
+        handler.removeCallbacks(osdHide)
+        osdView.visibility = View.GONE
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val down = event.action == KeyEvent.ACTION_DOWN
+        if (settingsVisible) {
+            // Settings has its own focus navigation; digit keys belong to
+            // its dialogs, never to the jump buffer. Back leaves WITHOUT
+            // saving (the editor works on a copy until Save is pressed).
+            if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+                if (down) closeSettings()
+                return true
+            }
+            return super.dispatchKeyEvent(event)
+        }
         if (listVisible) {
             when (event.keyCode) {
                 KeyEvent.KEYCODE_DPAD_LEFT -> { if (down) switchGroup(-1); return true }
@@ -609,16 +989,34 @@ class MainActivity : Activity() {
             KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_CHANNEL_UP -> { if (down) zap(-1); return true }
             KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_CHANNEL_DOWN -> { if (down) zap(1); return true }
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
+            KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                // OK with digits pending = jump NOW, don't wait out the window
+                if (down) {
+                    if (digitBuffer.isNotEmpty()) commitDigitBuffer() else showList()
+                }
+                return true
+            }
             KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
-            KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_BACK -> { if (down) showList(); return true }
+            KeyEvent.KEYCODE_MENU -> { if (down) showList(); return true }
+            KeyEvent.KEYCODE_BACK -> {
+                if (down) {
+                    if (digitBuffer.isNotEmpty()) cancelDigitBuffer() else showList()
+                }
+                return true
+            }
             KeyEvent.KEYCODE_0, KeyEvent.KEYCODE_1, KeyEvent.KEYCODE_2, KeyEvent.KEYCODE_3,
             KeyEvent.KEYCODE_4, KeyEvent.KEYCODE_5, KeyEvent.KEYCODE_6, KeyEvent.KEYCODE_7,
             KeyEvent.KEYCODE_8, KeyEvent.KEYCODE_9 -> {
                 if (down) {
-                    digitBuffer += (event.keyCode - KeyEvent.KEYCODE_0).toString()
+                    if (digitBuffer.length < 6) {
+                        digitBuffer += (event.keyCode - KeyEvent.KEYCODE_0).toString()
+                    }
+                    // big on-screen readout of the digits typed so far; the
+                    // 2 s window restarts at EVERY digit (measured from the
+                    // last one), so a slow TV remote still gets both digits in
                     showOsd(digitBuffer)
-                    handler.removeCallbacks(digitJump)
-                    handler.postDelayed(digitJump, 1200)
+                    handler.removeCallbacks(commitDigits)
+                    handler.postDelayed(commitDigits, DIGIT_WINDOW_MS)
                 }
                 return true
             }
@@ -635,7 +1033,7 @@ class MainActivity : Activity() {
     private fun parseM3u(text: String): MutableList<Channel> {
         val out = mutableListOf<Channel>()
         var name: String? = null
-        var group = "Bangladesh"
+        var group = "Entertainment"
         var country = "BD"
         for (raw in text.lines()) {
             val line = raw.trim()
@@ -644,7 +1042,7 @@ class MainActivity : Activity() {
                 val g = Regex("""group-title="([^"]*)"""").find(line)?.groupValues?.get(1)
                 if (!g.isNullOrBlank()) group = g
                 val c = Regex("""tvg-country="([^"]*)"""").find(line)?.groupValues?.get(1)
-                country = if (!c.isNullOrBlank()) c else if (group == "India") "IN" else "BD"
+                country = if (!c.isNullOrBlank()) c else "BD"
             } else if (line.startsWith("http")) {
                 val url = line.split("#")[0].trim()
                 val n = name ?: continue
@@ -676,7 +1074,7 @@ class MainActivity : Activity() {
             if (parsed.isNotEmpty()) return parsed
         } catch (e: Exception) { }
         return mutableListOf(
-            Channel("Zee Bangla", "India", "IN", mutableListOf(
+            Channel("Zee Bangla", "Entertainment", "IN", mutableListOf(
                 "https://raw.githubusercontent.com/amazeyourself/adaptive-streams/refs/heads/main/streams/in/YuppTV/ZeeBanglaHD.m3u8",
                 "https://tvsen6.aynaott.com/ZeeBangla/index.m3u8"))
         )
