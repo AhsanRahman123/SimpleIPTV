@@ -6,11 +6,17 @@ import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.Editable
+import android.text.InputFilter
+import android.text.InputType
+import android.text.TextWatcher
+import android.text.method.DigitsKeyListener
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.KeyEvent
@@ -18,8 +24,10 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ListView
@@ -620,68 +628,167 @@ class MainActivity : Activity() {
 
     // Numeric keypad dialog, two modes:
     //  - autoSubmitLen > 0 (settings-code entry): fires onDone the moment
-    //    that many digits are typed; no OK button needed.
+    //    that many digits are entered; no OK button needed.
     //  - autoSubmitLen = 0 (editing a shortcut number): OK confirms.
     // Used by touch (tap) and by remote (D-pad + OK on the focused button).
+    //
+    // v2.1.5 fixes from Pranto's phone field test (itel S23 in LANDSCAPE):
+    //  1) FIT — the old pad used natural button heights, so the dialog was
+    //     taller than a landscape phone screen: the lower rows were clipped
+    //     mid-row and could not be tapped at all. The pad now derives its
+    //     grid height from the real screen height (minus room for the
+    //     dialog title, the field and the Cancel/OK bar) and splits it
+    //     evenly across the 4 rows by weight, with button min-heights
+    //     cleared. Every row (1-9, Clear/0/⌫) plus Cancel/OK is therefore
+    //     always fully on screen — portrait, landscape and TV.
+    //  2) TYPABLE — the readout is a real numeric EditText. Tapping it on
+    //     the phone opens the phone's own keyboard; typed digits and pad
+    //     taps write into the same field (the field's text is the single
+    //     source of truth, the auto-submit watcher included), so the two
+    //     paths can be mixed freely. On TV the field never traps D-pad
+    //     focus: at the text edges, and for Up/Down, arrow keys hand focus
+    //     to the neighbouring control.
     private fun showNumberPad(title: String, initial: String, autoSubmitLen: Int,
                               onDone: (String) -> Unit) {
-        var buf = initial
-        val display = TextView(this).apply {
-            text = if (buf.isEmpty()) "____" else buf
+        var dlg: AlertDialog? = null
+        var submitted = false
+        fun submit(value: String) {
+            if (submitted) return
+            submitted = true
+            dlg?.dismiss()
+            onDone(value)
+        }
+
+        val field = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            keyListener = DigitsKeyListener.getInstance("0123456789")
+            filters = arrayOf<InputFilter>(InputFilter.LengthFilter(6))
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            setSingleLine(true)
             setTextColor(Color.WHITE)
-            textSize = 38f
+            setHintTextColor(Color.parseColor("#8A94A6"))
+            hint = "____"
+            textSize = 30f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            setPadding(dp(10), dp(14), dp(10), dp(14))
-        }
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(8), dp(16), dp(8))
-            addView(display)
-        }
-        var dlg: AlertDialog? = null
-        fun refresh() { display.text = if (buf.isEmpty()) "____" else buf }
-        fun digit(d: String) {
-            if (buf.length >= 6) return
-            buf += d
-            refresh()
-            if (autoSubmitLen > 0 && buf.length >= autoSubmitLen) {
-                val done = buf
-                dlg?.dismiss()
-                onDone(done)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1B2531"))
+                setStroke(dp(1), Color.parseColor("#3A4A5F"))
+                cornerRadius = dp(8).toFloat()
+            }
+            // Never trap remote focus inside the text field (see header).
+            setOnKeyListener { v, keyCode, event ->
+                if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
+                val dir = when (keyCode) {
+                    KeyEvent.KEYCODE_DPAD_LEFT ->
+                        if (selectionStart == 0) View.FOCUS_LEFT
+                        else return@setOnKeyListener false
+                    KeyEvent.KEYCODE_DPAD_RIGHT ->
+                        if (selectionEnd == (text?.length ?: 0)) View.FOCUS_RIGHT
+                        else return@setOnKeyListener false
+                    KeyEvent.KEYCODE_DPAD_UP -> View.FOCUS_UP
+                    KeyEvent.KEYCODE_DPAD_DOWN -> View.FOCUS_DOWN
+                    else -> return@setOnKeyListener false
+                }
+                val next = v.focusSearch(dir)
+                if (next != null && next !== v) {
+                    next.requestFocus()
+                    true
+                } else false
+            }
+            // Phone keyboard's Done key confirms, same as the OK button.
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_DONE && autoSubmitLen == 0) {
+                    submit(text.toString())
+                    true
+                } else false
             }
         }
+        field.setText(initial)
+        field.setSelection(field.text.length)
+        // One watcher serves both input paths: pad taps set the text, and
+        // so does typing on the phone keyboard. Auto-submit (code entry)
+        // therefore behaves identically however the digits arrived.
+        field.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                if (autoSubmitLen > 0 && (s?.length ?: 0) >= autoSubmitLen) {
+                    submit(s.toString())
+                }
+            }
+        })
+
+        fun setFieldText(t: String) {
+            field.setText(t)
+            field.setSelection(field.text.length)
+        }
+        fun digit(d: String) {
+            val cur = field.text.toString()
+            if (cur.length >= 6) return
+            setFieldText(cur + d)
+        }
+
+        // Grid height from the real screen height (see header, fix 1).
+        val gridH = (resources.displayMetrics.heightPixels - dp(200))
+            .coerceIn(dp(140), dp(320))
+        val grid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val rows = listOf(
             listOf("1", "2", "3"), listOf("4", "5", "6"),
             listOf("7", "8", "9"), listOf("Clear", "0", "⌫"))
+        var firstButton: Button? = null
         for (r in rows) {
             val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             for (label in r) {
                 val b = Button(this).apply {
                     text = label
-                    textSize = 24f
+                    textSize = 22f
+                    minHeight = 0
+                    minimumHeight = 0
+                    setPadding(dp(4), dp(2), dp(4), dp(2))
                     setOnClickListener {
                         when (label) {
-                            "Clear" -> { buf = ""; refresh() }
-                            "⌫" -> { if (buf.isNotEmpty()) buf = buf.dropLast(1); refresh() }
+                            "Clear" -> setFieldText("")
+                            "⌫" -> {
+                                val cur = field.text.toString()
+                                if (cur.isNotEmpty()) setFieldText(cur.dropLast(1))
+                            }
                             else -> digit(label)
                         }
                     }
                 }
+                if (firstButton == null) firstButton = b
                 line.addView(b, LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
                     leftMargin = dp(3); rightMargin = dp(3); topMargin = dp(3); bottomMargin = dp(3)
                 })
             }
-            box.addView(line)
+            grid.addView(line, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        }
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            minimumWidth = dp(340)
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            addView(field, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            addView(grid, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, gridH).apply { topMargin = dp(8) })
         }
         val builder = AlertDialog.Builder(this).setTitle(title).setView(box)
             .setNegativeButton("Cancel", null)
         if (autoSubmitLen == 0) {
-            builder.setPositiveButton("OK") { _, _ -> onDone(buf) }
+            builder.setPositiveButton("OK") { _, _ -> submit(field.text.toString()) }
         }
         dlg = builder.create()
         dlg.show()
+        // If the phone keyboard opens, the dialog resizes instead of being
+        // covered; the weighted grid compresses and stays whole.
+        dlg.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        // Remote users start on the pad itself, not inside the text field.
+        firstButton?.requestFocus()
     }
 
     private fun showCodePad() {
