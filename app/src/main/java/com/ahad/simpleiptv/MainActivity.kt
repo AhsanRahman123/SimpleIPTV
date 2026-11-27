@@ -21,12 +21,16 @@ import android.widget.ArrayAdapter
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.ProgressBar
 import android.widget.TextView
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.ui.PlayerView
 import java.io.File
 import java.net.HttpURLConnection
@@ -39,7 +43,7 @@ class MainActivity : Activity() {
 
     companion object {
         const val REMOTE_LIST_URL = "https://raw.githubusercontent.com/AhsanRahman123/SimpleIPTV/main/channels.m3u"
-        val GROUP_ORDER = listOf("Favourites", "Bangladesh", "News", "Sports", "India Bangla", "Hindi Film", "Islamic")
+        val GROUP_ORDER = listOf("Favourites", "Bangladesh", "India")
     }
 
     private var channels = mutableListOf<Channel>()
@@ -49,6 +53,9 @@ class MainActivity : Activity() {
     private lateinit var panel: LinearLayout
     private lateinit var groupTitle: TextView
     private lateinit var listView: ListView
+    private lateinit var spinner: ProgressBar
+    private lateinit var pauseView: TextView
+    private var userPaused = false
     private lateinit var adapter: ArrayAdapter<Channel>
     private var player: ExoPlayer? = null
 
@@ -82,7 +89,7 @@ class MainActivity : Activity() {
         channels = loadBestLocalList()
         buildUi()
 
-        player = ExoPlayer.Builder(this).build().also { p ->
+        player = ExoPlayer.Builder(this, buildRenderersFactory()).build().also { p ->
             playerView.player = p
             p.addListener(object : Player.Listener {
                 override fun onPlayerError(error: PlaybackException) {
@@ -92,9 +99,16 @@ class MainActivity : Activity() {
                     firstFrameDone = true
                     stallReloads = 0
                     hideMessage()
+                    spinner.visibility = View.GONE
                 }
                 override fun onPlaybackStateChanged(state: Int) {
-                    if (state == Player.STATE_READY) firstFrameDone = true
+                    if (state == Player.STATE_READY) {
+                        firstFrameDone = true
+                        spinner.visibility = View.GONE
+                    } else if (state == Player.STATE_BUFFERING && !userPaused) {
+                        // rebuffering stall: show the wheel instead of a frozen/blank picture
+                        spinner.visibility = View.VISIBLE
+                    }
                 }
             })
         }
@@ -105,6 +119,39 @@ class MainActivity : Activity() {
         val startIdx = findStartChannel()
         playChannel(startIdx, 0)
         fetchRemoteList()
+    }
+
+    // ---------- Player setup ----------
+
+    // Some cheap TV/phone hardware video decoders corrupt certain streams
+    // (the picture turns green or breaks into glitch bands while the sound
+    // stays fine). Prefer a SOFTWARE video decoder whenever the device has
+    // one, and keep decoder fallback on so a failing decoder is swapped for
+    // the next one instead of showing a broken picture.
+    private fun isSoftwareDecoder(name: String): Boolean {
+        val n = name.lowercase()
+        return n.startsWith("omx.google.") || n.startsWith("c2.android.") ||
+            n.contains("software") || n.contains(".sw.") || n.endsWith(".sw")
+    }
+
+    private fun buildRenderersFactory(): DefaultRenderersFactory {
+        val selector = object : MediaCodecSelector {
+            override fun getDecoderInfos(
+                mimeType: String,
+                requiresSecureDecoder: Boolean,
+                requiresTunnelingDecoder: Boolean
+            ): List<MediaCodecInfo> {
+                val infos = MediaCodecSelector.DEFAULT.getDecoderInfos(
+                    mimeType, requiresSecureDecoder, requiresTunnelingDecoder)
+                if (!MimeTypes.isVideo(mimeType)) return infos
+                if (infos.none { isSoftwareDecoder(it.name) }) return infos
+                return infos.sortedWith(
+                    compareBy { if (isSoftwareDecoder(it.name)) 0 else 1 })
+            }
+        }
+        return DefaultRenderersFactory(this)
+            .setEnableDecoderFallback(true)
+            .setMediaCodecSelector(selector)
     }
 
     // ---------- UI ----------
@@ -173,6 +220,28 @@ class MainActivity : Activity() {
             visibility = View.GONE
         }
         root.addView(msgView, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { gravity = Gravity.CENTER })
+
+        // big loading wheel: shown while a channel loads or rebuffers,
+        // so the screen never just sits blank black
+        spinner = ProgressBar(this).apply { visibility = View.GONE }
+        root.addView(spinner, FrameLayout.LayoutParams(dp(150), dp(150)).apply {
+            gravity = Gravity.CENTER
+        })
+
+        // big paused indicator, stays on screen while the viewer has paused
+        pauseView = TextView(this).apply {
+            text = "⏸  Paused"
+            setTextColor(Color.WHITE)
+            textSize = 40f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#B0000000"))
+            setPadding(dp(30), dp(18), dp(30), dp(18))
+            visibility = View.GONE
+        }
+        root.addView(pauseView, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { gravity = Gravity.CENTER })
 
@@ -269,6 +338,10 @@ class MainActivity : Activity() {
                 if (listVisible) hideList() else showList()
                 return true
             }
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                if (!listVisible) togglePause()
+                return true
+            }
             override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
                 if (listVisible || e1 == null) return false
                 val dy = e2.y - e1.y
@@ -297,12 +370,10 @@ class MainActivity : Activity() {
     private fun showList() {
         if (channels.isEmpty()) return
         listVisible = true
-        val cur = channels.getOrNull(currentIndex)
-        currentGroup = when {
-            cur != null && favourites.contains(cur.name) && prefs.getBoolean("favFirst", true) -> cur.group
-            cur != null -> cur.group
-            else -> availableGroups().firstOrNull() ?: "Bangladesh"
-        }
+        // The list always opens on the Favourites section (Pranto's rule):
+        // the channels he marked are the first thing seen. If there are no
+        // favourites yet, the section opens with the "hold OK to add" hint.
+        currentGroup = "Favourites"
         refreshGroup(selectCurrent = true)
         panel.visibility = View.VISIBLE
         listView.requestFocus()
@@ -367,10 +438,14 @@ class MainActivity : Activity() {
         if (ch.urls.isEmpty()) { advanceAfterFailure(); return }
         currentIndex = index
         currentUrlIdx = urlIdx.coerceIn(0, ch.urls.size - 1)
+        // changing channel always clears a pause
+        userPaused = false
+        pauseView.visibility = View.GONE
         prefs.edit().putString("lastName", ch.name).apply()
         loadStartedAt = System.currentTimeMillis()
         firstFrameDone = false
         lastPosition = -1
+        spinner.visibility = View.VISIBLE
         val url = ch.urls[currentUrlIdx]
         val item = MediaItem.Builder()
             .setUri(url)
@@ -388,6 +463,25 @@ class MainActivity : Activity() {
         if (channels.isEmpty()) return
         val next = (currentIndex + delta + channels.size) % channels.size
         playChannel(next, 0)
+    }
+
+    // Pause like YouTube live: pause freezes the picture; resume jumps to
+    // the live edge (the missed part is skipped, nothing is buffered).
+    private fun togglePause() {
+        val p = player ?: return
+        if (userPaused) {
+            userPaused = false
+            pauseView.visibility = View.GONE
+            spinner.visibility = View.VISIBLE
+            try { p.seekToDefaultPosition() } catch (e: Exception) { }
+            p.playWhenReady = true
+            showOsd("▶  Live")
+        } else {
+            userPaused = true
+            p.playWhenReady = false
+            spinner.visibility = View.GONE
+            pauseView.visibility = View.VISIBLE
+        }
     }
 
     private fun onStreamFailed() {
@@ -409,7 +503,7 @@ class MainActivity : Activity() {
             override fun run() {
                 try {
                     val p = player
-                    if (p != null && !listVisible && !networkDown) {
+                    if (p != null && !listVisible && !networkDown && !userPaused) {
                         val now = System.currentTimeMillis()
                         if (!firstFrameDone && now - loadStartedAt > 10000) {
                             onStreamFailed()
@@ -501,6 +595,8 @@ class MainActivity : Activity() {
             return super.dispatchKeyEvent(event)
         }
         when (event.keyCode) {
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY,
+            KeyEvent.KEYCODE_MEDIA_PAUSE -> { if (down) togglePause(); return true }
             KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_CHANNEL_UP -> { if (down) zap(-1); return true }
             KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_CHANNEL_DOWN -> { if (down) zap(1); return true }
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
@@ -521,7 +617,7 @@ class MainActivity : Activity() {
         return super.dispatchKeyEvent(event)
     }
 
-    override fun onStart() { super.onStart(); player?.play() }
+    override fun onStart() { super.onStart(); if (!userPaused) player?.play() }
     override fun onStop() { super.onStop(); player?.pause() }
     override fun onDestroy() { super.onDestroy(); player?.release(); player = null }
 
@@ -539,7 +635,7 @@ class MainActivity : Activity() {
                 val g = Regex("""group-title="([^"]*)"""").find(line)?.groupValues?.get(1)
                 if (!g.isNullOrBlank()) group = g
                 val c = Regex("""tvg-country="([^"]*)"""").find(line)?.groupValues?.get(1)
-                country = if (!c.isNullOrBlank()) c else if (group.startsWith("India") || group == "Hindi Film") "IN" else "BD"
+                country = if (!c.isNullOrBlank()) c else if (group == "India") "IN" else "BD"
             } else if (line.startsWith("http")) {
                 val url = line.split("#")[0].trim()
                 val n = name ?: continue
@@ -571,7 +667,7 @@ class MainActivity : Activity() {
             if (parsed.isNotEmpty()) return parsed
         } catch (e: Exception) { }
         return mutableListOf(
-            Channel("Zee Bangla", "India Bangla", "IN", mutableListOf(
+            Channel("Zee Bangla", "India", "IN", mutableListOf(
                 "https://raw.githubusercontent.com/amazeyourself/adaptive-streams/refs/heads/main/streams/in/YuppTV/ZeeBanglaHD.m3u8",
                 "https://tvsen6.aynaott.com/ZeeBangla/index.m3u8"))
         )
