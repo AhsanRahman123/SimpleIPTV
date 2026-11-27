@@ -111,6 +111,34 @@ class MainActivity : Activity() {
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
+    // Big group-switch button for the list header. Tappable on touchscreens,
+    // focusable + OK-activatable with a TV remote; after activation focus
+    // returns to the channel list so D-pad focus is never trapped here.
+    private fun navButton(glyph: String, delta: Int): TextView {
+        val bg = android.graphics.drawable.StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused),
+                ColorDrawable(Color.parseColor("#42A5F5")))
+            addState(intArrayOf(android.R.attr.state_pressed),
+                ColorDrawable(Color.parseColor("#42A5F5")))
+            addState(intArrayOf(), ColorDrawable(Color.parseColor("#2A3646")))
+        }
+        return TextView(this).apply {
+            text = glyph
+            setTextColor(Color.WHITE)
+            textSize = 30f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = bg
+            isFocusable = true
+            isClickable = true
+            contentDescription = if (delta < 0) "Previous group" else "Next group"
+            setOnClickListener {
+                switchGroup(delta)
+                listView.requestFocus()
+            }
+        }
+    }
+
     private fun buildUi() {
         val root = FrameLayout(this)
         root.setBackgroundColor(Color.BLACK)
@@ -155,15 +183,27 @@ class MainActivity : Activity() {
             setPadding(dp(16), dp(16), dp(16), dp(16))
             visibility = View.GONE
         }
+        // header row: big ◀ group title ▶ — tappable on phones, remote-focusable on TV
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        headerRow.addView(navButton("◀", -1), LinearLayout.LayoutParams(dp(72), dp(64)))
         groupTitle = TextView(this).apply {
             setTextColor(Color.parseColor("#FFD54F"))
             textSize = 28f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(6), 0, 0, dp(10))
+            gravity = Gravity.CENTER
+            setPadding(dp(8), 0, dp(8), 0)
         }
-        panel.addView(groupTitle)
+        headerRow.addView(groupTitle, LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        headerRow.addView(navButton("▶", 1), LinearLayout.LayoutParams(dp(72), dp(64)))
+        panel.addView(headerRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(6) })
         val hint = TextView(this).apply {
-            text = "Left / Right = change group • Hold OK = favourite ★"
+            text = "Tap ◀ ▶ or use Left / Right = change group • Hold OK = favourite ★"
             setTextColor(Color.parseColor("#8A94A6"))
             textSize = 16f
             setPadding(dp(6), 0, 0, dp(8))
@@ -199,6 +239,25 @@ class MainActivity : Activity() {
                 true
             }
         }
+        // Horizontal swipe on the list = change group (touchscreen way to do
+        // what Left/Right does on a remote). Only a clear, fast, strongly
+        // horizontal fling is consumed; everything else returns false so
+        // vertical scrolling, clicks and long-presses work exactly as before.
+        val listGestures = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
+                if (e1 == null) return false
+                val dx = e2.x - e1.x
+                val dy = e2.y - e1.y
+                val adx = kotlin.math.abs(dx)
+                val ady = kotlin.math.abs(dy)
+                if (adx > dp(120) && adx > ady * 2 && kotlin.math.abs(vx) > 300) {
+                    if (dx < 0) switchGroup(1) else switchGroup(-1)
+                    return true
+                }
+                return false
+            }
+        })
+        listView.setOnTouchListener { _, ev -> listGestures.onTouchEvent(ev) }
         panel.addView(listView, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         root.addView(panel, FrameLayout.LayoutParams(dp(560), ViewGroup.LayoutParams.MATCH_PARENT))
