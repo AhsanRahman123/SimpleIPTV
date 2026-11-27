@@ -370,10 +370,19 @@ class MainActivity : Activity() {
     private fun showList() {
         if (channels.isEmpty()) return
         listVisible = true
-        // The list always opens on the Favourites section (Pranto's rule):
-        // the channels he marked are the first thing seen. If there are no
-        // favourites yet, the section opens with the "hold OK to add" hint.
-        currentGroup = "Favourites"
+        // The list opens where the viewer currently is: the category of the
+        // channel playing right now (its Bangladesh/India group in the main
+        // ordering), with that channel selected and scrolled into view.
+        // Being a favourite does NOT pull the list to the Favourites section
+        // (that was v2.1 behaviour and it annoyed Pranto while zapping —
+        // every reopen dumped him back on Favourites). Favourites stays one
+        // Left/Right or ◀ ▶ step away, first in the group order.
+        val curGroup = channels.getOrNull(currentIndex)?.group
+        currentGroup = when {
+            curGroup != null && availableGroups().contains(curGroup) -> curGroup
+            availableGroups().isNotEmpty() -> availableGroups().first()
+            else -> "Favourites"
+        }
         refreshGroup(selectCurrent = true)
         panel.visibility = View.VISIBLE
         listView.requestFocus()
