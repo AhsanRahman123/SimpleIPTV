@@ -3,6 +3,17 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// Fixed signing key (v2.1.2+): when the CI secrets are present, the workflow
+// decodes the permanent Pranto TV keystore and passes its location/passwords
+// via these environment variables. Without them (plain local build), the
+// build falls back to the default debug signing so it never hard-fails.
+val ksPath = System.getenv("KEYSTORE_PATH")
+val ksStorePw = System.getenv("KEYSTORE_PASSWORD")
+val ksAlias = System.getenv("KEY_ALIAS")
+val ksKeyPw = System.getenv("KEY_PASSWORD")
+val hasFixedKey = !ksPath.isNullOrBlank() && !ksStorePw.isNullOrBlank() &&
+    !ksAlias.isNullOrBlank() && !ksKeyPw.isNullOrBlank()
+
 android {
     namespace = "com.ahad.simpleiptv"
     compileSdk = 34
@@ -11,13 +22,28 @@ android {
         applicationId = "com.ahad.simpleiptv"
         minSdk = 21
         targetSdk = 34
-        versionCode = 6
-        versionName = "2.1.1"
+        versionCode = 7
+        versionName = "2.1.2"
+    }
+
+    signingConfigs {
+        if (hasFixedKey) {
+            create("fixed") {
+                storeFile = file(ksPath!!)
+                storePassword = ksStorePw
+                keyAlias = ksAlias
+                keyPassword = ksKeyPw
+            }
+        }
     }
 
     buildTypes {
+        debug {
+            if (hasFixedKey) signingConfig = signingConfigs.getByName("fixed")
+        }
         release {
             isMinifyEnabled = false
+            if (hasFixedKey) signingConfig = signingConfigs.getByName("fixed")
         }
     }
     compileOptions {
