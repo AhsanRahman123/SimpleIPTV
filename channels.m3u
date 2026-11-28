@@ -289,3 +289,27 @@ https://dzkyvlfyge.erbvr.com/PeaceTvBangla/tracks-v3a1/mono.m3u8
 https://dzkyvlfyge.erbvr.com/PeaceTvBangla/tracks-v2a1/mono.m3u8
 #EXTINF:-1 tvg-country="BD" group-title="Islamic",Salam Bangla
 http://115.187.41.216:8080/hls/salambangla/index.m3u8
+#EXTINF:-1 tvg-country="IN" group-title="Music",Sangeet Bangla
+https://cdn.pishow.tv/ott/live/1143/master.m3u8
+#EXTINF:-1 tvg-country="IN" group-title="Music",9XM
+https://wiselp.wiseplayout.com/9XM/master.m3u8
+#EXTINF:-1 tvg-country="IN" group-title="Music",9X Jalwa
+https://wiselp.wiseplayout.com/9X_Jalwa/master.m3u8
+#EXTINF:-1 tvg-country="IN" group-title="Music",B4U Music
+https://amg01408-amg01408c5-amgplt0747.playout.now3.amagi.tv/b4um001/playlist.m3u8
+#EXTINF:-1 tvg-country="IN" group-title="Music",Mastiii
+https://mumbai-edge.smartplaytv.in/MastiMusic/index.m3u8
+#EXTINF:-1 tvg-country="IN" group-title="Music",Zoom
+https://dai.google.com/linear/hls/event/JCAm25qkRXiKcK1AJMlvKQ/master.m3u8
+#EXTINF:-1 tvg-country="IN" group-title="Music",Music India
+https://fta.ektv.in/live/158/master.m3u8
+#EXTINF:-1 tvg-country="IN" group-title="Music",Dhoom Music
+https://cdn.pishow.tv/ott/live/1456/master.m3u8
+#EXTINF:-1 tvg-country="IN" group-title="Music",Dhoom Music 2
+http://103.175.73.12:8080/live/378/378_0.m3u8
+#EXTINF:-1 tvg-country="IN" group-title="Music",Orange Bangla TV
+https://cdn.pishow.tv/ott/live/1499/master.m3u8
+#EXTINF:-1 tvg-country="BD" group-title="Music",ZB Music
+https://server.zillarbarta.com/zbmusic/index.m3u8
+#EXTINF:-1 tvg-country="IN" group-title="Music",Insync
+https://d1msejlow1t3l4.cloudfront.net/fta/insync/playlist.m3u8
