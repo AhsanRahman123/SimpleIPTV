@@ -151,6 +151,15 @@ class MainActivity : Activity() {
     // Settings "Favourites order" editor — channel names, in order. The
     // favourites SET above ("favs" in prefs) is not touched by this.
     private var favOrder: MutableList<String> = mutableListOf()
+    // Custom per-category channel order (v2.1.13): category name ->
+    // channel names in HIS order, saved from the Settings "Reorder
+    // channels" editor. Alphabetical (m3u) order no longer governs
+    // anything: effectiveChannels() below is the single ordered
+    // pipeline the list, the global numbers, digit jumps and zapping
+    // all consume. effCache is that pipeline, rebuilt whenever the
+    // channel list or a saved order changes.
+    private var catOrder: MutableMap<String, MutableList<String>> = mutableMapOf()
+    private var effCache: List<Channel>? = null
 
     // watchdog state
     private var activityStarted = false
@@ -210,6 +219,7 @@ class MainActivity : Activity() {
         favourites = (prefs.getStringSet("favs", emptySet()) ?: emptySet()).toMutableSet()
         loadShortcuts()
         loadFavOrder()
+        loadCatOrder()
 
         channels = loadBestLocalList()
         buildUi()
@@ -570,7 +580,9 @@ class MainActivity : Activity() {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                 val v = super.getView(position, convertView, parent) as TextView
                 val ch = getItem(position)!!
-                val num = channels.indexOf(ch) + 1
+                // The number shown is the position in HIS order
+                // (the ordered pipeline), v2.1.13.
+                val num = effectiveChannels().indexOf(ch) + 1
                 val star = if (favourites.contains(ch.name)) "★ " else ""
                 v.text = "$num.  $star${ch.name}"
                 v.setTextColor(Color.WHITE)
@@ -748,6 +760,16 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(10) })
 
+        // Per-category channel order (v2.1.13): pick a category,
+        // then arrange its channels with the same grab-and-move
+        // editor. His order then governs the list, the numbers,
+        // digit jumps and zapping everywhere.
+        val catOrderBtn = settingsBtn("↕  Reorder channels")
+        catOrderBtn.setOnClickListener { showCategoryOrderPicker() }
+        settingsPanel.addView(catOrderBtn, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(10) })
+
         // Backup & Restore (v2.1.12): export/import the whole personal
         // setup (favourites + their order + shortcuts + last channel)
         // as one small JSON file in Downloads. Settings-only actions —
@@ -798,6 +820,80 @@ class MainActivity : Activity() {
         prefs.edit().putString("favOrder_v1", favOrder.joinToString("\n")).apply()
     }
 
+    // Custom category order storage (v2.1.13): one JSON object in
+    // prefs key "catOrder_v1" — { "News": [names…], "Sports": […] } —
+    // the same org.json style the backup file uses. A category with
+    // no saved order simply follows the channels.m3u order.
+    private fun loadCatOrder() {
+        catOrder.clear()
+        try {
+            val raw = prefs.getString("catOrder_v1", "") ?: ""
+            if (raw.isNotBlank()) {
+                val obj = JSONObject(raw)
+                val keys = obj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    val arr = obj.optJSONArray(k) ?: continue
+                    val list = jsonStringList(arr) ?: continue
+                    catOrder[k] = list.toMutableList()
+                }
+            }
+        } catch (e: Exception) { catOrder.clear() }
+    }
+
+    private fun persistCatOrder() {
+        val obj = JSONObject()
+        for ((g, names) in catOrder) {
+            val a = JSONArray()
+            for (n in names) a.put(n)
+            obj.put(g, a)
+        }
+        prefs.edit().putString("catOrder_v1", obj.toString()).apply()
+    }
+
+    private fun invalidateOrderCache() { effCache = null }
+
+    // One category's channels in the effective order: his saved
+    // order first (names no longer in the category drop out
+    // silently), then any channel not yet in the saved order
+    // appended in channels.m3u order — so a list update never loses
+    // his arrangement; new channels land at their category's end.
+    private fun categoryChannels(group: String): List<Channel> {
+        val inGroup = channels.filter { it.group == group }
+        if (inGroup.isEmpty()) return inGroup
+        val saved = catOrder[group] ?: return inGroup
+        val byName = inGroup.associateBy { it.name }
+        val added = mutableSetOf<String>()
+        val result = mutableListOf<Channel>()
+        for (name in saved) {
+            val ch = byName[name]
+            if (ch != null && added.add(name)) result.add(ch)
+        }
+        for (ch in inGroup) if (added.add(ch.name)) result.add(ch)
+        return result
+    }
+
+    // THE ordered pipeline (v2.1.13): every channel, in category
+    // order (GROUP_ORDER, Favourites excluded — it is a virtual
+    // section, not a category), each category in its effective
+    // order above. List display, global numbering, digit-jump
+    // positions, Up/Down + CH+/CH− zapping and search ordering all
+    // read THIS — never the raw parsed list.
+    private fun effectiveChannels(): List<Channel> {
+        effCache?.let { return it }
+        val result = mutableListOf<Channel>()
+        for (g in GROUP_ORDER) {
+            if (g == "Favourites") continue
+            result.addAll(categoryChannels(g))
+        }
+        // Safety net for any group outside GROUP_ORDER (none in the
+        // shipped list): those channels keep their m3u order at the
+        // end rather than vanishing.
+        for (ch in channels) if (!result.contains(ch)) result.add(ch)
+        effCache = result
+        return result
+    }
+
     // ---------- Backup & Restore (v2.1.12) ----------
     // One small human-readable JSON file, PrantoTV-Backup.json, in the
     // public Downloads folder:
@@ -805,6 +901,7 @@ class MainActivity : Activity() {
     //     "favourites":    [channel names, in display order],
     //     "favouriteOrder":[channel names, the favOrder_v1 list],
     //     "shortcuts":     {"5": "Zee Bangla", ...},
+    //     "categoryOrder": {"News": [names…], ...}   (v2.1.13, optional),
     //     "lastChannel":   "Zee Bangla"        (omitted if none) }
     // Export reads the live in-memory state; import validates the
     // whole file BEFORE touching anything, then replaces favourites,
@@ -828,6 +925,16 @@ class MainActivity : Activity() {
         val scObj = JSONObject()
         for ((num, name) in shortcuts) scObj.put(num, name)
         root.put("shortcuts", scObj)
+        // Custom per-category order (v2.1.13), optional on import:
+        // backups written before this field existed restore exactly
+        // as before.
+        val coObj = JSONObject()
+        for ((g, names) in catOrder) {
+            val a = JSONArray()
+            for (n in names) a.put(n)
+            coObj.put(g, a)
+        }
+        root.put("categoryOrder", coObj)
         val last = prefs.getString("lastName", null)
         if (!last.isNullOrBlank()) root.put("lastChannel", last)
         return root.toString(2)
@@ -1029,6 +1136,27 @@ class MainActivity : Activity() {
             if (v !is String) { settingsStatus.text = damaged; return }
             newLast = v
         }
+        // Optional categoryOrder (v2.1.13): when present it must be
+        // an object of string arrays; keys that are not known
+        // categories are ignored, so a backup from a list with
+        // different categories still restores. Absent = the field
+        // simply does not change (old backups restore as before).
+        var newCatOrder: MutableMap<String, MutableList<String>>? = null
+        if (root.has("categoryOrder")) {
+            val coObj = root.optJSONObject("categoryOrder")
+            if (coObj == null) { settingsStatus.text = damaged; return }
+            val m = mutableMapOf<String, MutableList<String>>()
+            val ckeys = coObj.keys()
+            while (ckeys.hasNext()) {
+                val k = ckeys.next()
+                if (k !in GROUP_ORDER || k == "Favourites") continue
+                val arr = coObj.optJSONArray(k)
+                val lst = if (arr != null) jsonStringList(arr) else null
+                if (lst == null) { settingsStatus.text = damaged; return }
+                m[k] = lst.toMutableList()
+            }
+            newCatOrder = m
+        }
         // Fully valid — apply. Names not in the current channel list
         // drop out silently.
         val validNames = channels.map { it.name }.toSet()
@@ -1040,6 +1168,14 @@ class MainActivity : Activity() {
         shortcuts.clear()
         for ((num, name) in newShortcuts) if (name in validNames) shortcuts[num] = name
         persistShortcuts()
+        if (newCatOrder != null) {
+            catOrder.clear()
+            for ((g, names) in newCatOrder) {
+                catOrder[g] = names.filter { it in validNames }.distinct().toMutableList()
+            }
+            persistCatOrder()
+            invalidateOrderCache()
+        }
         if (newLast != null) {
             // Next start resumes there only if the channel still
             // exists; otherwise clear the saved position so the usual
@@ -1075,7 +1211,9 @@ class MainActivity : Activity() {
             val ch = byName[name]
             if (ch != null && favourites.contains(name) && added.add(name)) result.add(ch)
         }
-        for (ch in channels) {
+        // The not-yet-ordered tail follows the ordered pipeline
+        // (v2.1.13) rather than the raw list.
+        for (ch in effectiveChannels()) {
             if (favourites.contains(ch.name) && added.add(ch.name)) result.add(ch)
         }
         return result
@@ -1352,11 +1490,82 @@ class MainActivity : Activity() {
     // lifting the finger drops it. Plain Up/Down on an ungrabbed row
     // just moves the selection, as in any list. Numbers renumber live.
     private fun showFavOrderEditor() {
-        val working = orderedFavouriteChannels().map { it.name }.toMutableList()
-        if (working.isEmpty()) {
+        val names = orderedFavouriteChannels().map { it.name }
+        if (names.isEmpty()) {
             settingsStatus.text = "No favourites yet — hold OK on a channel to add one."
             return
         }
+        showOrderEditor("Reorder favourites", names, allowDelete = true) { saved ->
+            favOrder = saved.toMutableList()
+            persistFavOrder()
+            // v2.1.13: rows deleted in this editor leave the
+            // favourites SET here, on Save — deletions were staged
+            // on the working copy, so Cancel/Back loses nothing.
+            // The set and favOrder_v1 stay consistent: a removed
+            // channel leaves both.
+            val removedNames = favourites.filter { it !in saved }
+            if (removedNames.isNotEmpty()) {
+                favourites.removeAll(removedNames)
+                prefs.edit().putStringSet("favs", HashSet(favourites)).apply()
+            }
+            settingsStatus.text = ""
+            // If the editor was opened from the Favourites section
+            // (hold-OK there), refresh that list so the new
+            // order/removals are what is on screen.
+            if (listVisible && !searchActive) refreshGroup(selectCurrent = false)
+        }
+    }
+
+    // Category order editor entry (v2.1.13): Settings -> category
+    // picker -> the same grab-and-move editor, without delete
+    // (channels are never deleted — the list owns membership; this
+    // editor only arranges). Save persists that category's order
+    // and every consumer of the ordered pipeline follows at once.
+    private fun showCategoryOrderPicker() {
+        val groups = availableGroups()
+            .filter { it != "Favourites" && channelsInGroup(it).isNotEmpty() }
+        if (groups.isEmpty()) {
+            settingsStatus.text = "No channels to reorder yet."
+            return
+        }
+        var dlg: AlertDialog? = null
+        val nameAdapter = ArrayAdapter(this, android.R.layout.simple_list_item_1,
+            groups.toMutableList())
+        val pickList = ListView(this).apply {
+            adapter = nameAdapter
+            setOnItemClickListener { _, _, pos, _ ->
+                val g = nameAdapter.getItem(pos) ?: return@setOnItemClickListener
+                dlg?.dismiss()
+                showCategoryOrderEditor(g)
+            }
+        }
+        dlg = AlertDialog.Builder(this)
+            .setTitle("Reorder channels — choose a category")
+            .setView(pickList)
+            .setNegativeButton("Cancel", null)
+            .create()
+        dlg.show()
+    }
+
+    private fun showCategoryOrderEditor(group: String) {
+        val names = categoryChannels(group).map { it.name }
+        if (names.isEmpty()) return
+        showOrderEditor("Reorder $group", names, allowDelete = false) { saved ->
+            catOrder[group] = saved.toMutableList()
+            persistCatOrder()
+            invalidateOrderCache()
+            settingsStatus.text = ""
+            if (listVisible && !searchActive) refreshGroup(selectCurrent = false)
+        }
+    }
+
+    // The shared grab-and-move order editor (built for favourites
+    // in v2.1.10/v2.1.11, generalized in v2.1.13 for per-category
+    // channel order). Works on a COPY of initialNames; only Save
+    // hands the result to onSave — Cancel/Back discards it.
+    private fun showOrderEditor(title: String, initialNames: List<String>,
+                                allowDelete: Boolean, onSave: (List<String>) -> Unit) {
+        val working = initialNames.toMutableList()
         val accent = Color.parseColor("#42A5F5")
         // Grab state: grabbedPos < 0 = nothing held. grabbedFrom is
         // where the held channel started, for Back-cancels-the-move.
@@ -1482,7 +1691,7 @@ class MainActivity : Activity() {
         // Nothing reaches the favourites set until Save (see the
         // dialog's Save handler below).
         fun deleteSelectedRow() {
-            if (grabbedPos >= 0) return
+            if (!allowDelete || grabbedPos >= 0) return
             val pos = orderList.selectedItemPosition
             if (pos !in working.indices) return
             working.removeAt(pos)
@@ -1603,7 +1812,8 @@ class MainActivity : Activity() {
             setOnKeyListener { _, keyCode, event -> handleEditorKey(keyCode, event) }
         }
         val hint = TextView(this).apply {
-            text = "Hold OK to pick up • ↑ ↓ to move • OK to drop • RED / 🗑 removes"
+            text = if (allowDelete) "Hold OK to pick up • ↑ ↓ to move • OK to drop • RED / 🗑 removes"
+                   else "Hold OK to pick up • ↑ ↓ to move • OK to drop"
             setTextColor(Color.parseColor("#999999"))
             textSize = 14f
             setPadding(0, 0, 0, dp(8))
@@ -1628,33 +1838,20 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             addView(orderList, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, listH))
-            addView(deleteBtn, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(10) })
+            if (allowDelete) {
+                addView(deleteBtn, LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(10) })
+            }
         }
         val dlg = AlertDialog.Builder(this)
-            .setTitle("Reorder favourites")
+            .setTitle(title)
             .setView(box)
             .setPositiveButton("Save") { _, _ ->
-                favOrder = working.toMutableList()
-                persistFavOrder()
-                // v2.1.13: rows deleted in this editor leave the
-                // favourites SET here, on Save — until now the
-                // working copy only ever reordered, so a name could
-                // never leave the set from this dialog. Deletions
-                // were staged on the copy, so Cancel/Back still
-                // loses nothing. The set and favOrder_v1 stay
-                // consistent: a removed channel leaves both.
-                val removedNames = favourites.filter { it !in working }
-                if (removedNames.isNotEmpty()) {
-                    favourites.removeAll(removedNames)
-                    prefs.edit().putStringSet("favs", HashSet(favourites)).apply()
-                }
-                settingsStatus.text = ""
-                // If the editor was opened from the Favourites
-                // section (hold-OK there), refresh that list so the
-                // new order/removals are what is on screen.
-                if (listVisible && !searchActive) refreshGroup(selectCurrent = false)
+                // The caller decides what the saved order means
+                // (favourites order + set pruning, or one
+                // category's saved order).
+                onSave(working.toList())
                 orderListRef = null
             }
             .setNegativeButton("Cancel") { _, _ -> orderListRef = null }
@@ -1868,7 +2065,7 @@ class MainActivity : Activity() {
 
     private fun channelsInGroup(group: String): List<Channel> =
         if (group == "Favourites") orderedFavouriteChannels()
-        else channels.filter { it.group == group }
+        else categoryChannels(group)
 
     private fun showList() {
         if (channels.isEmpty()) return
@@ -2059,7 +2256,9 @@ class MainActivity : Activity() {
 
     private fun refreshSearchResults(keepSelection: Boolean = false) {
         val q = searchQuery
-        val results = channels.filter { it.name.contains(q, ignoreCase = true) }
+        // Search results follow the ordered pipeline (v2.1.13):
+        // category order, his order inside each category.
+        val results = effectiveChannels().filter { it.name.contains(q, ignoreCase = true) }
         val prevPos = listView.selectedItemPosition
         groupChannels = results
         groupTitle.text = when {
@@ -2077,16 +2276,24 @@ class MainActivity : Activity() {
 
     // ---------- Playback ----------
 
+    // Deterministic start (v2.1.13, Pranto's rule): a FRESH start
+    // (cold process — TV was off, or the app was exited and is
+    // reopened) always plays the same first channel: the FIRST
+    // FAVOURITE (position 1 of the Favourites order) when favourites
+    // exist, otherwise channel #1 — the first channel of the first
+    // category in the ordered pipeline. Resume-last-channel is
+    // GONE (it was also a prime freeze suspect: a persisted-state
+    // relaunch path; the "lastName" pref is still written by
+    // playChannel and still carried in backups, but nothing reads
+    // it for start behaviour anymore). This runs only from
+    // onCreate; returning to a still-alive session (onStart) never
+    // changes the loaded channel.
     private fun findStartChannel(): Int {
         if (channels.isEmpty()) return 0
-        val lastName = prefs.getString("lastName", null)
-        if (lastName != null) {
-            val i = channels.indexOfFirst { it.name == lastName }
-            if (i >= 0) return i
-        }
-        val zee = channels.indexOfFirst { it.name.equals("Zee Bangla", ignoreCase = true) }
-        if (zee >= 0) return zee
-        return 0
+        val favs = orderedFavouriteChannels()
+        if (favs.isNotEmpty()) return channels.indexOf(favs[0])
+        val eff = effectiveChannels()
+        return if (eff.isNotEmpty()) channels.indexOf(eff[0]) else 0
     }
 
     private fun playChannel(index: Int, urlIdx: Int, keepStallLadder: Boolean = false) {
@@ -2131,13 +2338,20 @@ class MainActivity : Activity() {
             prepare()
             playWhenReady = true
         }
-        showOsd("${index + 1}   ${ch.name}")
+        showOsd("${effectiveChannels().indexOf(ch) + 1}   ${ch.name}")
     }
 
     private fun zap(delta: Int) {
         if (channels.isEmpty()) return
-        val next = (currentIndex + delta + channels.size) % channels.size
-        playChannel(next, 0)
+        // Zapping walks the ordered pipeline (v2.1.13): Up/Down and
+        // CH+/CH− visit channels in HIS order, wrapping at the ends.
+        val eff = effectiveChannels()
+        if (eff.isEmpty()) return
+        val cur = channels.getOrNull(currentIndex) ?: return
+        val pos = eff.indexOf(cur)
+        val from = if (pos >= 0) pos else 0
+        val next = eff[(from + delta + eff.size) % eff.size]
+        playChannel(channels.indexOf(next), 0)
     }
 
     // Pause like YouTube live: pause freezes the picture; resume jumps to
@@ -2447,7 +2661,10 @@ class MainActivity : Activity() {
             // through to the plain position jump below
         }
         val n = seq.toIntOrNull()
-        if (n != null && n in 1..channels.size) playChannel(n - 1, 0)
+        // A plain number is a position in HIS order (v2.1.13) —
+        // the same numbering the list and the OSD show.
+        val eff = effectiveChannels()
+        if (n != null && n in 1..eff.size) playChannel(channels.indexOf(eff[n - 1]), 0)
     }
 
     private fun cancelDigitBuffer() {
@@ -2698,6 +2915,7 @@ class MainActivity : Activity() {
                         // Playback continues byte-for-byte undisturbed.
                         val curName = channels.getOrNull(currentIndex)?.name
                         channels = parsed
+                        invalidateOrderCache()
                         val ni = if (curName != null) channels.indexOfFirst { it.name == curName } else -1
                         if (ni >= 0) currentIndex = ni
                         else if (currentIndex >= channels.size) currentIndex = 0
