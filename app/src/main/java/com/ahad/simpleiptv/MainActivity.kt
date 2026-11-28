@@ -116,6 +116,10 @@ class MainActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("iptv2", Context.MODE_PRIVATE) }
     private var favourites: MutableSet<String> = mutableSetOf()
+    // Favourites display order (v2.1.10): the custom order saved by the
+    // Settings "Favourites order" editor — channel names, in order. The
+    // favourites SET above ("favs" in prefs) is not touched by this.
+    private var favOrder: MutableList<String> = mutableListOf()
 
     // watchdog state
     private var activityStarted = false
@@ -140,6 +144,10 @@ class MainActivity : Activity() {
 
     private data class ShortcutRow(var number: String, var channelName: String?)
     private var editRows = mutableListOf<ShortcutRow>()
+    // The favourites-order editor dialog's list while that dialog is
+    // open (v2.1.10); null otherwise. Lets the dialog's refresh/move
+    // helpers reach the list without capturing it before it exists.
+    private var orderListRef: ListView? = null
     private var rowNumViews = mutableListOf<TextView>()
 
     // Phone settings access: long-press (~3 s) on the list's category title.
@@ -157,6 +165,7 @@ class MainActivity : Activity() {
 
         favourites = (prefs.getStringSet("favs", emptySet()) ?: emptySet()).toMutableSet()
         loadShortcuts()
+        loadFavOrder()
 
         channels = loadBestLocalList()
         buildUi()
@@ -180,6 +189,23 @@ class MainActivity : Activity() {
                     } else if (state == Player.STATE_BUFFERING && !userPaused) {
                         // rebuffering stall: show the wheel instead of a frozen/blank picture
                         spinner.visibility = View.VISIBLE
+                    }
+                }
+                override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                    // v2.1.10: the instant anything that is NOT the
+                    // viewer clears playWhenReady, undo it (posted, so
+                    // the change settles first). This is the airtight
+                    // form of the v2.1.9 defence: v2.1.9 only recovered
+                    // on window-focus return or a 5 s watchdog tick,
+                    // and only in READY/BUFFERING — a pause landing in
+                    // any other state, or one whose focus-return event
+                    // never comes (IME/system-overlay churn on TV
+                    // firmware), could still stick. The helper's guards
+                    // keep it silent for a deliberate pause (userPaused
+                    // is set first), for onStop (activityStarted is
+                    // cleared first) and when no stream is loaded.
+                    if (!playWhenReady) {
+                        handler.post { resumeIfExternallyPaused() }
                     }
                 }
             })
@@ -646,6 +672,15 @@ class MainActivity : Activity() {
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         settingsPanel.addView(btnRow)
 
+        // Favourites order editor entry (v2.1.10): its own dialog with
+        // its own Save — the favourites order is independent of the
+        // shortcut rows above and of their Save button.
+        val orderBtn = settingsBtn("★  Reorder favourites")
+        orderBtn.setOnClickListener { showFavOrderEditor() }
+        settingsPanel.addView(orderBtn, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(10) })
+
         root.addView(settingsPanel, FrameLayout.LayoutParams(
             dp(660), ViewGroup.LayoutParams.MATCH_PARENT))
     }
@@ -664,6 +699,41 @@ class MainActivity : Activity() {
     private fun persistShortcuts() {
         val raw = shortcuts.entries.joinToString("\n") { "${it.key}|${it.value}" }
         prefs.edit().putString("shortcuts_v1", raw).apply()
+    }
+
+    // Favourites order storage (v2.1.10): channel names, one per line,
+    // in prefs key "favOrder_v1" — the same plain-text style as
+    // shortcuts_v1. Purely additive: the "favs" set is unchanged, so
+    // existing favourites migrate cleanly (with no saved order, the
+    // display order below is the old main-list order).
+    private fun loadFavOrder() {
+        favOrder = (prefs.getString("favOrder_v1", "") ?: "")
+            .lines().map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
+    }
+
+    private fun persistFavOrder() {
+        prefs.edit().putString("favOrder_v1", favOrder.joinToString("\n")).apply()
+    }
+
+    // The favourites in the order the Favourites section shows them:
+    // the saved custom order first (entries that are still favourites
+    // and still in the channel list — anything else drops out silently),
+    // then any favourite not in the saved order — i.e. channels
+    // favourited later — appended at the END, in main-list order among
+    // themselves. With no saved order this is exactly the pre-v2.1.10
+    // behaviour (main-list order).
+    private fun orderedFavouriteChannels(): List<Channel> {
+        val byName = channels.associateBy { it.name }
+        val added = mutableSetOf<String>()
+        val result = mutableListOf<Channel>()
+        for (name in favOrder) {
+            val ch = byName[name]
+            if (ch != null && favourites.contains(name) && added.add(name)) result.add(ch)
+        }
+        for (ch in channels) {
+            if (favourites.contains(ch.name) && added.add(ch.name)) result.add(ch)
+        }
+        return result
     }
 
     private fun openSettings() {
@@ -911,6 +981,122 @@ class MainActivity : Activity() {
         showOsd("Shortcuts saved")
     }
 
+    // Favourites order editor (v2.1.10): a dialog over Settings, in the
+    // channel picker's dialog style. It works on a COPY of the current
+    // display order (which seeds from the saved order, or from the old
+    // main-list order when none is saved yet); only this dialog's Save
+    // writes favOrder/prefs — Cancel or Back discards the copy.
+    // Controls: D-pad Up/Down MOVES the selected row (the row carries
+    // the selection with it, so repeated presses keep moving the same
+    // channel); tapping a row selects it, and the ▲ / ▼ buttons move
+    // the selected row for touch/mouse use. Numbers renumber live.
+    private fun showFavOrderEditor() {
+        val working = orderedFavouriteChannels().map { it.name }.toMutableList()
+        if (working.isEmpty()) {
+            settingsStatus.text = "No favourites yet — hold OK on a channel to add one."
+            return
+        }
+        val orderAdapter = ArrayAdapter(this,
+            android.R.layout.simple_list_item_activated_1, mutableListOf<String>())
+        fun refreshOrderRows(selectPos: Int) {
+            orderAdapter.clear()
+            orderAdapter.addAll(working.mapIndexed { i, n -> "${i + 1}.   $n" })
+            orderAdapter.notifyDataSetChanged()
+            if (selectPos in working.indices) {
+                orderListRef?.setItemChecked(selectPos, true)
+                orderListRef?.setSelection(selectPos)
+            }
+        }
+        fun moveSelected(delta: Int) {
+            val list = orderListRef ?: return
+            val pos = list.checkedItemPosition
+            if (pos < 0) return
+            val next = pos + delta
+            if (next < 0 || next >= working.size) return
+            val tmp = working[pos]; working[pos] = working[next]; working[next] = tmp
+            refreshOrderRows(next)
+        }
+        val orderList = ListView(this).apply {
+            adapter = orderAdapter
+            choiceMode = ListView.CHOICE_MODE_SINGLE
+            setOnItemClickListener { _, _, pos, _ -> setItemChecked(pos, true) }
+            // View-level key listener runs BEFORE the list's own key
+            // handling, so D-pad Up/Down moves the selected row (per
+            // the editor's design) instead of just moving selection.
+            setOnKeyListener { _, keyCode, event ->
+                if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
+                when (keyCode) {
+                    KeyEvent.KEYCODE_DPAD_UP -> { moveSelected(-1); true }
+                    KeyEvent.KEYCODE_DPAD_DOWN -> { moveSelected(1); true }
+                    else -> false
+                }
+            }
+        }
+        orderListRef = orderList
+        val upBtn = Button(this).apply {
+            text = "▲  Move up"
+            setOnClickListener { moveSelected(-1) }
+        }
+        val downBtn = Button(this).apply {
+            text = "▼  Move down"
+            setOnClickListener { moveSelected(1) }
+        }
+        val moveRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(upBtn, LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+            addView(downBtn, LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        // List height from the real screen height (same fit approach as
+        // the number pad / channel picker), so the dialog never
+        // overflows the screen.
+        val listH = (resources.displayMetrics.heightPixels - dp(340))
+            .coerceIn(dp(160), dp(380))
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            addView(orderList, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, listH))
+            addView(moveRow, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) })
+        }
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("Favourites order — Up/Down moves a channel")
+            .setView(box)
+            .setPositiveButton("Save") { _, _ ->
+                favOrder = working.toMutableList()
+                persistFavOrder()
+                settingsStatus.text = ""
+                orderListRef = null
+            }
+            .setNegativeButton("Cancel") { _, _ -> orderListRef = null }
+            .create()
+        dlg.setOnCancelListener { orderListRef = null }
+        // The dialog is a separate window (the activity's
+        // dispatchKeyEvent never sees its keys): D-pad Up/Down moves
+        // the selected row instead of moving the selection; volume keys
+        // are never consumed (v2.1.9 rule); digit keys are swallowed by
+        // the dialog window and never reach the jump buffer, exactly as
+        // with the channel picker. Back cancels (discards the copy).
+        dlg.setOnKeyListener { _, keyCode, event ->
+            when {
+                (keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
+                    keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
+                    keyCode == KeyEvent.KEYCODE_VOLUME_MUTE) -> false
+                event.action == KeyEvent.ACTION_DOWN &&
+                    keyCode == KeyEvent.KEYCODE_DPAD_UP -> { moveSelected(-1); true }
+                event.action == KeyEvent.ACTION_DOWN &&
+                    keyCode == KeyEvent.KEYCODE_DPAD_DOWN -> { moveSelected(1); true }
+                else -> false
+            }
+        }
+        dlg.show()
+        refreshOrderRows(0)
+        orderList.requestFocus()
+    }
+
     // Numeric keypad dialog, two modes:
     //  - autoSubmitLen > 0 (settings-code entry): fires onDone the moment
     //    that many digits are entered; no OK button needed.
@@ -1092,7 +1278,7 @@ class MainActivity : Activity() {
     }
 
     private fun channelsInGroup(group: String): List<Channel> =
-        if (group == "Favourites") channels.filter { favourites.contains(it.name) }
+        if (group == "Favourites") orderedFavouriteChannels()
         else channels.filter { it.group == group }
 
     private fun showList() {
@@ -1649,12 +1835,27 @@ class MainActivity : Activity() {
     // again. A deliberate pause sets userPaused first, so it is never
     // overridden; error/failover states (IDLE/ENDED) are left to the
     // failover logic, and a stopped (backgrounded) app stays silent.
+    //
+    // v2.1.10 strengthening (field report: on v2.1.9 a channel could
+    // still freeze a few seconds in, on any channel, with no key press):
+    // the diff v2.1.6→v2.1.9 adds NO new pause call — onStop() below is
+    // still the only non-viewer pause in the app — but v2.1.7 added the
+    // app's first IME/showSoftInput and extra focus-churn paths, which
+    // on TV firmware can drive exactly that lifecycle, and this helper
+    // had three holes: it ran only on focus return / watchdog tick, it
+    // ignored a pause landing in STATE_IDLE (e.g. mid-prepare), and a
+    // focus-return event is not guaranteed after IME/overlay churn.
+    // Now the player listener (onPlayWhenReadyChanged) calls this the
+    // moment playWhenReady drops, and IDLE-with-a-loaded-item heals
+    // too. ENDED stays with the failover logic.
     private fun resumeIfExternallyPaused() {
         val p = player ?: return
         if (!activityStarted || userPaused || networkDown) return
+        if (p.currentMediaItem == null) return
         if (!p.playWhenReady &&
             (p.playbackState == Player.STATE_READY ||
-                p.playbackState == Player.STATE_BUFFERING)) {
+                p.playbackState == Player.STATE_BUFFERING ||
+                p.playbackState == Player.STATE_IDLE)) {
             p.play()
         }
     }
