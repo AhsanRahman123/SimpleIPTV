@@ -2730,26 +2730,25 @@ class MainActivity : Activity() {
         if (channels.isEmpty()) return
         clearRowActions()
         listVisible = true
-        // v2.1.18: whenever the list is opened fresh (cold start, or
-        // reopened from fullscreen) it lands on All Channels, AT
-        // THE TOP OF THE COMBINED LIST — selection on position 1
-        // (★1, the first favourite), so the daily channels are the
-        // first thing seen and no section switch is needed to
-        // reach them ("the app will always stay at that top
-        // position"). This supersedes the v2.1.8 "open on the
-        // Favourites section" default; the Favourites SECTION
-        // itself is unchanged — one Left/Right step away, and the
-        // colour buttons still jump straight to it
-        // (goToFavourites). With no favourites there is no top
-        // block and the open is the old channel-list fallback:
-        // refreshGroup(selectCurrent = true) selects the playing
-        // channel's row, else the first row. While the list stays
-        // open, Left/Right navigation is untouched: the default
-        // applies only at the moment the list is (re)opened.
+        // v2.1.21: a fresh open lands on All Channels WITH THE
+        // PLAYING CHANNEL'S ROW SELECTED — its true position in
+        // the ONE combined list (favourites top block included),
+        // which is exactly refreshGroup(selectCurrent = true)'s
+        // rule (the playing channel's row, else row 0 if it is
+        // somehow not in the list). This supersedes the v2.1.18
+        // open-at-the-top default (selection forced to row 0
+        // whenever a favourites top block existed): the viewer
+        // opens the list to see where he IS, and the favourites
+        // are still one short scroll up. Only this normal open
+        // changes: search-trigger opens still land on the search
+        // box (onSearchTrigger focuses it after showList), the
+        // Favourites section and colour buttons keep their own
+        // landing (goToFavourites), and a digit jump still lands
+        // on the jumped row (showDigitJumpInList). While the list
+        // stays open, Left/Right navigation is untouched: the
+        // default applies only at the moment the list is opened.
         currentGroup = SECTION_CHANNELS
-        val hasTopBlock = orderedFavouriteChannels().isNotEmpty()
-        refreshGroup(selectCurrent = !hasTopBlock)
-        if (hasTopBlock) listView.setSelection(0)
+        refreshGroup(selectCurrent = true)
         panel.visibility = View.VISIBLE
         listView.requestFocus()
     }
