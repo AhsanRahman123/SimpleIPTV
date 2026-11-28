@@ -149,6 +149,14 @@ class MainActivity : Activity() {
     private var listVisible = false
     private var currentGroup = "Favourites"
     private var groupChannels: List<Channel> = emptyList()
+    // The category context the PLAYING channel was reached through
+    // (v2.1.15, per-category numbering): the OSD number and the
+    // digit-jump context are positions inside THIS section. A
+    // channel picked in Favourites keeps "Favourites" here, so its
+    // number is its Favourites position; a channel reached by zap,
+    // digit shortcut or failover takes its home category. Updated
+    // inside playChannel only — see its context rule there.
+    private var playContextGroup: String = "News"
 
     // Channel search (v2.1.7): a search state inside the list panel. While
     // it is active, groupChannels holds the cross-category name matches
@@ -171,9 +179,10 @@ class MainActivity : Activity() {
     // channel names in HIS order, saved from the Settings "Reorder
     // channels" editor. Alphabetical (m3u) order no longer governs
     // anything: effectiveChannels() below is the single ordered
-    // pipeline the list, the global numbers, digit jumps and zapping
-    // all consume. effCache is that pipeline, rebuilt whenever the
-    // channel list or a saved order changes.
+    // pipeline the list order, digit jumps and zapping all consume.
+    // (The NUMBERS shown are per-category since v2.1.15 — see
+    // playContextGroup.) effCache is that pipeline, rebuilt whenever
+    // the channel list or a saved order changes.
     private var catOrder: MutableMap<String, MutableList<String>> = mutableMapOf()
     private var effCache: List<Channel>? = null
 
@@ -279,7 +288,12 @@ class MainActivity : Activity() {
         startStallWatchdog()
 
         val startIdx = findStartChannel()
-        playChannel(startIdx, 0)
+        // The deterministic start's numbering context (v2.1.15): a
+        // start on the first favourite is a Favourites-context play
+        // ("1 <name>"); otherwise the channel's home category.
+        playChannel(startIdx, 0, contextGroup =
+            if (orderedFavouriteChannels().isNotEmpty()) "Favourites"
+            else channels.getOrNull(startIdx)?.group)
         fetchRemoteList()
     }
 
@@ -798,9 +812,17 @@ class MainActivity : Activity() {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                 val v = super.getView(position, convertView, parent) as TextView
                 val ch = getItem(position)!!
-                // The number shown is the position in HIS order
-                // (the ordered pipeline), v2.1.13.
-                val num = effectiveChannels().indexOf(ch) + 1
+                // The number shown is the channel's position WITHIN
+                // its category, in HIS order (v2.1.15) — every
+                // category numbers from 1, so the number matches the
+                // reorder editors and the digit jumps. While browsing
+                // a section, the adapter holds exactly that section's
+                // channels in order, so the row position IS the
+                // number; search results span categories, so there
+                // the number is the position in the channel's home
+                // category.
+                val num = if (searchActive) categoryChannels(ch.group).indexOf(ch) + 1
+                          else position + 1
                 val star = if (favourites.contains(ch.name)) "★ " else ""
                 v.text = "$num.  $star${ch.name}"
                 v.setTextColor(Color.WHITE)
@@ -817,7 +839,12 @@ class MainActivity : Activity() {
             setOnItemClickListener { _, _, pos, _ ->
                 val ch = groupChannels.getOrNull(pos) ?: return@setOnItemClickListener
                 hideList()
-                playChannel(channels.indexOf(ch), 0)
+                // Picked from the section on screen: that section is
+                // the channel's numbering context (v2.1.15). Search
+                // results pass no context — the channel takes its
+                // home category.
+                playChannel(channels.indexOf(ch), 0,
+                    contextGroup = if (searchActive) null else currentGroup)
             }
             setOnItemLongClickListener { _, _, pos, _ ->
                 val ch = groupChannels.getOrNull(pos) ?: return@setOnItemLongClickListener true
@@ -1104,9 +1131,11 @@ class MainActivity : Activity() {
     // THE ordered pipeline (v2.1.13): every channel, in category
     // order (GROUP_ORDER, Favourites excluded — it is a virtual
     // section, not a category), each category in its effective
-    // order above. List display, global numbering, digit-jump
-    // positions, Up/Down + CH+/CH− zapping and search ordering all
-    // read THIS — never the raw parsed list.
+    // order above. List display order, Up/Down + CH+/CH− zapping
+    // sequence, search ordering and the start channel read THIS —
+    // never the raw parsed list. (Numbering is per-category since
+    // v2.1.15: positions are taken inside channelsInGroup(), not
+    // inside this flattened list.)
     private fun effectiveChannels(): List<Channel> {
         effCache?.let { return it }
         val result = mutableListOf<Channel>()
@@ -2617,9 +2646,19 @@ class MainActivity : Activity() {
         return if (eff.isNotEmpty()) channels.indexOf(eff[0]) else 0
     }
 
-    private fun playChannel(index: Int, urlIdx: Int, keepStallLadder: Boolean = false) {
+    private fun playChannel(index: Int, urlIdx: Int, keepStallLadder: Boolean = false,
+                            contextGroup: String? = null) {
         val ch = channels.getOrNull(index) ?: return
         if (ch.urls.isEmpty()) { advanceAfterFailure(); return }
+        // Numbering context (v2.1.15): an explicit context from the
+        // caller wins; a jump to a DIFFERENT channel without one
+        // (zap, digit shortcut, failover advance) takes the new
+        // channel's home category; a reload of the SAME channel
+        // (next-server failover, stall-ladder reload, player
+        // rebuild, network reload) keeps the context the channel
+        // was reached through. Computed before currentIndex moves.
+        if (contextGroup != null) playContextGroup = contextGroup
+        else if (index != currentIndex) playContextGroup = ch.group
         // Stall ladder bookkeeping (v2.1.13): a different channel or
         // URL starts the ladder over; a watchdog recovery reload of
         // the SAME stream keeps the ladder where it was, so the
@@ -2668,7 +2707,26 @@ class MainActivity : Activity() {
             prepare()
             playWhenReady = true
         }
-        showOsd("${effectiveChannels().indexOf(ch) + 1}   ${ch.name}")
+        // OSD readout (v2.1.15): "<position> - <name> (<category>)"
+        // where the position is inside the context section the
+        // channel was reached through — Favourites position and a
+        // "(Favourites)" tag for a Favourites play, home-category
+        // position and tag otherwise. Per-category numbers repeat
+        // across categories, so the tag names the section the
+        // number belongs to and removes all ambiguity. The fallback
+        // covers a context the channel is not a member of (cannot
+        // happen through the callers above, but never show 0).
+        val ctxPos = channelsInGroup(playContextGroup).indexOf(ch)
+        val osdNum: Int
+        val osdGroup: String
+        if (ctxPos >= 0) {
+            osdNum = ctxPos + 1
+            osdGroup = playContextGroup
+        } else {
+            osdNum = categoryChannels(ch.group).indexOf(ch) + 1
+            osdGroup = ch.group
+        }
+        showOsd("$osdNum - ${ch.name} ($osdGroup)")
     }
 
     private fun zap(delta: Int) {
@@ -3066,10 +3124,18 @@ class MainActivity : Activity() {
 
     private val commitDigits = Runnable { commitDigitBuffer() }
 
+    // The category a plain digit number resolves in (v2.1.15):
+    // the section on screen while the list is open, otherwise the
+    // context the playing channel was reached through. During
+    // search the digits belong to the search field, so the playing
+    // channel's context is the fallback there too.
+    private fun digitContextGroup(): String =
+        if (listVisible && !searchActive) currentGroup else playContextGroup
+
     // One commit path for every digit sequence, in priority order:
     //  (1) the settings code 7612 -> open Settings (never a channel jump)
     //  (2) a saved shortcut number -> its assigned channel
-    //  (3) a valid channel-list position -> that channel
+    //  (3) a valid position inside the current category -> that channel
     //  (4) anything else -> ignored, nothing happens
     private fun commitDigitBuffer() {
         val seq = digitBuffer
@@ -3087,10 +3153,18 @@ class MainActivity : Activity() {
             // through to the plain position jump below
         }
         val n = seq.toIntOrNull()
-        // A plain number is a position in HIS order (v2.1.13) —
-        // the same numbering the list and the OSD show.
-        val eff = effectiveChannels()
-        if (n != null && n in 1..eff.size) playChannel(channels.indexOf(eff[n - 1]), 0)
+        // A plain number is a position WITHIN THE CURRENT CATEGORY
+        // (v2.1.15) — every category numbers from 1 in HIS order,
+        // the same numbers the list rows and the OSD show. Before,
+        // it was a position in the whole flattened list, so the
+        // number on a channel and the number he typed drifted
+        // apart across category boundaries. The jump carries its
+        // context, so the OSD shows the very number he typed.
+        val ctxGroup = digitContextGroup()
+        val ctxChannels = channelsInGroup(ctxGroup)
+        if (n != null && n in 1..ctxChannels.size) {
+            playChannel(channels.indexOf(ctxChannels[n - 1]), 0, contextGroup = ctxGroup)
+        }
     }
 
     private fun cancelDigitBuffer() {
