@@ -290,6 +290,17 @@ class MainActivity : Activity() {
     private var lastResumeOutcome = ""
 
     private var digitBuffer = ""
+    // Digit readout inside the open channel list (v2.1.21): the
+    // list panel is added to the root AFTER the OSD, so it draws
+    // OVER it — while the list is open, the typed digits are also
+    // mirrored into the panel's hint line so the viewer always
+    // sees what he typed. listDigitReadout is only ever set by
+    // the list-context digit branch in dispatchKeyEvent, so the
+    // restore calls in commit/cancel are no-ops fullscreen and
+    // the fullscreen digit path is exactly as before.
+    private lateinit var panelHint: TextView
+    private var panelHintDefault = ""
+    private var listDigitReadout = false
     private var networkDown = false
 
     // ---------- Hidden settings / remapping ----------
@@ -879,13 +890,14 @@ class MainActivity : Activity() {
         // Index 0 = above the category header row added just before.
         panel.addView(searchBar, 0)
 
-        val hint = TextView(this).apply {
+        panelHint = TextView(this).apply {
             text = "◀ ▶ = group • Hold OK = ★ / reorder options • Coloured button = Favourites • Info / Menu key = search"
             setTextColor(Color.parseColor("#8A94A6"))
             textSize = 16f
             setPadding(dp(6), 0, 0, dp(8))
         }
-        panel.addView(hint)
+        panelHintDefault = panelHint.text.toString()
+        panel.addView(panelHint)
 
         // Action bar (v2.1.20): the ★ favourite toggle and the
         // drag-handle reorder icon for the row in ACTION MODE,
@@ -3722,6 +3734,7 @@ class MainActivity : Activity() {
         handler.removeCallbacks(commitDigits)
         handler.removeCallbacks(osdHide)
         osdView.visibility = View.GONE
+        clearListDigitReadout()
         if (seq.isEmpty()) return
         if (seq == SETTINGS_CODE) { openSettings(); return }
         val targetName = shortcuts[seq]
@@ -3780,6 +3793,23 @@ class MainActivity : Activity() {
         handler.removeCallbacks(commitDigits)
         handler.removeCallbacks(osdHide)
         osdView.visibility = View.GONE
+        clearListDigitReadout()
+    }
+
+    // The in-list digit readout (v2.1.21): mirror the typed digits
+    // into the panel's hint line while the channel list is open
+    // (the panel covers the fullscreen OSD, so the OSD alone could
+    // hide the digits behind it), and restore the hint on every
+    // buffer exit — commit (jump or ignore) and cancel alike.
+    private fun showListDigitReadout() {
+        listDigitReadout = true
+        panelHint.text = "Go to channel: $digitBuffer"
+    }
+
+    private fun clearListDigitReadout() {
+        if (!listDigitReadout) return
+        listDigitReadout = false
+        panelHint.text = panelHintDefault
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -3881,6 +3911,12 @@ class MainActivity : Activity() {
                         return true
                     }
                     KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> return true
+                    // Digits are inert during a grab (v2.1.21): the
+                    // mode owns the keys, like the colour/search keys.
+                    KeyEvent.KEYCODE_0, KeyEvent.KEYCODE_1, KeyEvent.KEYCODE_2,
+                    KeyEvent.KEYCODE_3, KeyEvent.KEYCODE_4, KeyEvent.KEYCODE_5,
+                    KeyEvent.KEYCODE_6, KeyEvent.KEYCODE_7, KeyEvent.KEYCODE_8,
+                    KeyEvent.KEYCODE_9 -> return true
                     else -> return super.dispatchKeyEvent(event)
                 }
             }
@@ -3907,6 +3943,13 @@ class MainActivity : Activity() {
                         if (down) exitActionMode()
                         return true
                     }
+                    // Digits are inert in action mode too (v2.1.21):
+                    // the mode owns the keys, like the colour/search
+                    // keys — the jump buffer is a plain-list feature.
+                    KeyEvent.KEYCODE_0, KeyEvent.KEYCODE_1, KeyEvent.KEYCODE_2,
+                    KeyEvent.KEYCODE_3, KeyEvent.KEYCODE_4, KeyEvent.KEYCODE_5,
+                    KeyEvent.KEYCODE_6, KeyEvent.KEYCODE_7, KeyEvent.KEYCODE_8,
+                    KeyEvent.KEYCODE_9 -> return true
                     else -> return super.dispatchKeyEvent(event)
                 }
             }
@@ -3919,10 +3962,62 @@ class MainActivity : Activity() {
                 KeyEvent.KEYCODE_CHANNEL_DOWN -> { if (down) moveListSelection(1); return true }
                 KeyEvent.KEYCODE_BACK -> {
                     if (down) {
-                        // Back steps out of the search box first (back
-                        // to the channel rows, filter cleared); only a
+                        // A pending digit jump is cancelled first
+                        // (v2.1.21) — the fullscreen Back rule. Then
+                        // Back steps out of the search box (back to
+                        // the channel rows, filter cleared); only a
                         // Back with focus in the list closes the list.
-                        if (searchField.hasFocus()) leaveSearchBox() else hideList()
+                        if (digitBuffer.isNotEmpty()) cancelDigitBuffer()
+                        else if (searchField.hasFocus()) leaveSearchBox() else hideList()
+                    }
+                    return true
+                }
+                // OK with digits pending commits the jump NOW
+                // (v2.1.21), exactly as fullscreen — without this,
+                // OK would play the highlighted row instead of the
+                // typed number. Only with focus on the rows: with
+                // the search box focused, OK is the field's own key
+                // (and the buffer cannot be pending from box typing
+                // anyway — digits there are text, see below). With
+                // no digits pending this branch passes the key on
+                // untouched, so the ListView click behaves as ever.
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
+                KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                    if (down && digitBuffer.isNotEmpty() && !searchField.hasFocus()) {
+                        commitDigitBuffer()
+                        return true
+                    }
+                    return super.dispatchKeyEvent(event)
+                }
+                // Digit keys (v2.1.21): with focus on the channel
+                // rows they feed the SAME jump buffer as fullscreen
+                // — same 2 s window from the last digit, same
+                // commit path, same landing (showDigitJumpInList
+                // keeps the list open on the jumped-to row). Before
+                // v2.1.21 they fell through to the focused view and
+                // never jumped (the ListView's own key handling ate
+                // them). With focus in the SEARCH BOX they are text
+                // for the filter and pass through untouched — focus
+                // is the whole boundary: box = text, rows = jump.
+                // (Search results can be on screen while focus sits
+                // on the rows — after leaving the box the filter is
+                // cleared anyway — and digits then jump, as here.)
+                KeyEvent.KEYCODE_0, KeyEvent.KEYCODE_1, KeyEvent.KEYCODE_2,
+                KeyEvent.KEYCODE_3, KeyEvent.KEYCODE_4, KeyEvent.KEYCODE_5,
+                KeyEvent.KEYCODE_6, KeyEvent.KEYCODE_7, KeyEvent.KEYCODE_8,
+                KeyEvent.KEYCODE_9 -> {
+                    if (searchField.hasFocus()) return super.dispatchKeyEvent(event)
+                    if (down) {
+                        if (digitBuffer.length < 6) {
+                            digitBuffer += (event.keyCode - KeyEvent.KEYCODE_0).toString()
+                        }
+                        // the fullscreen readout (may peek out from
+                        // behind the panel) AND the guaranteed-
+                        // visible mirror in the panel's hint line
+                        showOsd(digitBuffer)
+                        showListDigitReadout()
+                        handler.removeCallbacks(commitDigits)
+                        handler.postDelayed(commitDigits, DIGIT_WINDOW_MS)
                     }
                     return true
                 }
