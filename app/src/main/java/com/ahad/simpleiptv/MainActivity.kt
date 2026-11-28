@@ -166,7 +166,8 @@ class MainActivity : Activity() {
     private var favTopCount = 0
     // In-list row actions (v2.1.19): HOLDING OK on a channel-list row
     // opens ACTION MODE for that row — a ★ favourite toggle and a
-    // drag-handle reorder icon appear beside it, and NOTHING is
+    // drag-handle reorder icon appear in the panel's action bar
+    // (v2.1.20; in v2.1.19 they appeared beside the row), and NOTHING is
     // activated by the hold itself (Pranto's anti-accident rule for
     // slow/sticky TV remotes: the hold only SHOWS the options; a
     // deliberate Right onto the icons and an OK on one of them is
@@ -195,6 +196,13 @@ class MainActivity : Activity() {
     private var listGrabSegStart = 0
     private var listGrabSegEnd = -1
     private var listGrabFavSegment = false
+    // Action bar views (v2.1.20): the ★ / drag-handle strip is a
+    // bar inside the list PANEL (built in buildUi), NOT a part of
+    // the list rows — v2.1.19 built it inside every row and that
+    // build shipped the black-video regression (see getView).
+    private lateinit var actionBar: LinearLayout
+    private lateinit var actionStarView: TextView
+    private lateinit var actionHandleView: ImageView
     // The SECTION the PLAYING channel was reached through
     // ("Favourites" or SECTION_CHANNELS). Neither the OSD (the
     // readout always shows the channel-list number, v2.1.16) nor
@@ -879,73 +887,74 @@ class MainActivity : Activity() {
         }
         panel.addView(hint)
 
+        // Action bar (v2.1.20): the ★ favourite toggle and the
+        // drag-handle reorder icon for the row in ACTION MODE,
+        // shown as a bar between the hint and the list. In
+        // v2.1.19 this strip was built INSIDE every list row
+        // (hand-built row containers); v2.1.20 takes it out of
+        // the rows entirely — the rows are the plain framework
+        // TextViews of v2.1.18 again, and the strip is a single
+        // panel child, added with the same panel.addView pattern
+        // as the search bar and the hint. The bar is GONE unless
+        // a row is in action mode; updateActionBar() is the only
+        // writer of its visibility. The icons are never
+        // focusable — the ListView keeps real focus, and the
+        // icon "focus" is the actionFocus highlight driven from
+        // dispatchKeyEvent. (Touch can tap the icons directly.)
+        actionStarView = TextView(this).apply {
+            textSize = 30f
+            gravity = Gravity.CENTER
+            isFocusable = false
+            isFocusableInTouchMode = false
+            contentDescription = "Favourite"
+            setOnClickListener {
+                if (actionPos >= 0) activateActionStar(actionPos)
+            }
+        }
+        actionHandleView = ImageView(this).apply {
+            setImageResource(R.drawable.ic_drag_handle)
+            setColorFilter(Color.WHITE)
+            contentDescription = "Reorder"
+            isFocusable = false
+            isFocusableInTouchMode = false
+            setOnClickListener {
+                if (actionPos >= 0) activateActionReorder(actionPos)
+            }
+        }
+        actionBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), dp(4), dp(6), dp(4))
+            visibility = View.GONE
+            addView(actionStarView, LinearLayout.LayoutParams(dp(56), dp(56)).apply {
+                rightMargin = dp(6)
+            })
+            addView(actionHandleView, LinearLayout.LayoutParams(dp(56), dp(56)))
+            addView(TextView(this@MainActivity).apply {
+                text = "◀ ▶ choose • OK = do it • Back = hide"
+                setTextColor(Color.parseColor("#8A94A6"))
+                textSize = 15f
+                setPadding(dp(12), 0, 0, 0)
+            }, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        panel.addView(actionBar)
+
         adapter = object : ArrayAdapter<Channel>(this, android.R.layout.simple_list_item_1, mutableListOf()) {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                // Row structure (v2.1.19): a horizontal container —
-                // the channel label (weight 1) plus an ACTION STRIP
-                // (a ★ TextView and the drag-handle ImageView) that
-                // is only VISIBLE on the row in action mode. Rows
-                // are built/recycled by hand here; nothing else in
-                // the app touches row views. The strip children are
-                // never focusable — D-pad "focus" on an icon is the
-                // actionFocus highlight state, driven from
-                // dispatchKeyEvent while the ListView keeps real
-                // focus. (Touch can tap the icons directly.)
-                val row: LinearLayout
-                val label: TextView
-                val strip: LinearLayout
-                val starView: TextView
-                val handleView: ImageView
-                val existing = convertView as? LinearLayout
-                if (existing != null && existing.childCount == 2 &&
-                    existing.getChildAt(1) is LinearLayout) {
-                    row = existing
-                    label = existing.getChildAt(0) as TextView
-                    strip = existing.getChildAt(1) as LinearLayout
-                    starView = strip.getChildAt(0) as TextView
-                    handleView = strip.getChildAt(1) as ImageView
-                } else {
-                    label = TextView(this@MainActivity).apply {
-                        setTextColor(Color.WHITE)
-                        textSize = 27f
-                        gravity = Gravity.CENTER_VERTICAL
-                        setSingleLine(true)
-                        ellipsize = android.text.TextUtils.TruncateAt.END
-                    }
-                    starView = TextView(this@MainActivity).apply {
-                        textSize = 30f
-                        gravity = Gravity.CENTER
-                        isFocusable = false
-                        isFocusableInTouchMode = false
-                        contentDescription = "Favourite"
-                    }
-                    handleView = ImageView(this@MainActivity).apply {
-                        setImageResource(R.drawable.ic_drag_handle)
-                        setColorFilter(Color.WHITE)
-                        contentDescription = "Reorder"
-                        isFocusable = false
-                        isFocusableInTouchMode = false
-                    }
-                    strip = LinearLayout(this@MainActivity).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                        addView(starView, LinearLayout.LayoutParams(dp(56), dp(56)).apply {
-                            rightMargin = dp(6)
-                        })
-                        addView(handleView, LinearLayout.LayoutParams(dp(56), dp(56)))
-                    }
-                    row = LinearLayout(this@MainActivity).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                        setPadding(dp(14), dp(10), dp(10), dp(10))
-                        minimumHeight = dp(76)
-                        addView(label, LinearLayout.LayoutParams(
-                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-                        addView(strip, LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.WRAP_CONTENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT))
-                    }
-                }
+                // Row rendering (v2.1.20): the v2.1.18 framework
+                // TextView row, verbatim. v2.1.19 rebuilt every row
+                // by hand — a LinearLayout container carrying the
+                // action strip — the only view-hierarchy
+                // construction in that build, and v2.1.19 shipped
+                // a field-confirmed regression: black video with
+                // audio playing on every channel, clearing only
+                // when the process restarted. The strip now lives
+                // in the panel-level action bar (see buildUi);
+                // nothing but this TextView is ever built for a
+                // row, exactly as in v2.1.18.
+                val v = super.getView(position, convertView, parent) as TextView
                 val ch = getItem(position)!!
                 // Row text — ONE number space (v2.1.17): the number
                 // is the channel's position in the ONE channel list,
@@ -981,7 +990,7 @@ class MainActivity : Activity() {
                           else effectiveChannels().indexOf(ch) + 1
                 val star = if (favourites.contains(ch.name)) "★ " else ""
                 val tag = if (ch.group.isNotBlank()) " (${ch.group})" else ""
-                label.text = when {
+                v.text = when {
                     topBlockRow -> "★${position + 1} - ${ch.name}$tag"
                     // Favourites-section rows (v2.1.18): the same
                     // ★rank format — the number is the channel's
@@ -990,53 +999,10 @@ class MainActivity : Activity() {
                     !searchActive && currentGroup == "Favourites" -> "★$num - ${ch.name}$tag"
                     else -> "$num.  $star${ch.name}$tag"
                 }
-                // Action strip + row state (v2.1.19): the strip
-                // shows only on the action-mode row; the focused
-                // icon gets the accent chip behind it. The action
-                // row renders lifted (accent wash, scale 1.05 —
-                // the end state the entry bounce animates to, held
-                // here so recycling/rebinding can't lose it), and
-                // a grabbed row renders like the order editor's:
-                // solid accent, bold. Every bind first cancels any
-                // running animation and resets scale, so a recycled
-                // row never inherits a stale transform.
-                val inAction = !searchActive && position == actionPos
-                val grabbed = !searchActive && position == listGrabPos
-                row.animate().cancel()
-                strip.visibility = if (inAction) View.VISIBLE else View.GONE
-                if (inAction) {
-                    val isFav = favourites.contains(ch.name)
-                    starView.text = if (isFav) "★" else "☆"
-                    starView.setTextColor(
-                        if (isFav) Color.parseColor("#FFD54F") else Color.WHITE)
-                    starView.background = actionIconBg(actionFocus == 1)
-                    handleView.background = actionIconBg(actionFocus == 2)
-                    // Touch route to the same activations the
-                    // remote reaches via Right + OK.
-                    starView.setOnClickListener { activateActionStar(position) }
-                    handleView.setOnClickListener { activateActionReorder(position) }
-                }
-                when {
-                    grabbed -> {
-                        row.setBackgroundColor(Color.parseColor("#42A5F5"))
-                        label.typeface = Typeface.DEFAULT_BOLD
-                        row.scaleX = 1.05f
-                        row.scaleY = 1.05f
-                    }
-                    inAction -> {
-                        row.setBackgroundColor(Color.parseColor("#6642A5F5"))
-                        label.typeface = Typeface.DEFAULT_BOLD
-                        row.scaleX = 1.05f
-                        row.scaleY = 1.05f
-                    }
-                    else -> {
-                        row.setBackgroundColor(Color.TRANSPARENT)
-                        label.typeface = Typeface.DEFAULT
-                        row.scaleX = 1f
-                        row.scaleY = 1f
-                    }
-                }
-                return row
+                v.setTextColor(Color.WHITE)
+                v.textSize = 27f
+                v.setPadding(dp(14), dp(15), dp(14), dp(15))
+                return v
             }
         }
         listView = ListView(this).apply {
@@ -1074,7 +1040,7 @@ class MainActivity : Activity() {
                     // v2.1.19: hold-OK in a list row — All Channels
                     // AND the Favourites section alike — now opens
                     // the row's ACTION MODE (★ toggle + drag-handle
-                    // reorder beside the row) instead of acting
+                    // reorder in the action bar) instead of acting
                     // directly. The hold itself changes NOTHING:
                     // on a TV with a slow/sticky remote an
                     // accidental hold costs one Back press, never a
@@ -2912,28 +2878,35 @@ class MainActivity : Activity() {
         }
     }
 
-    // Animate the visible row view at [pos] between two scales —
-    // the same bounce language as the order editor's grabRow
-    // (OvershootInterpolator); the adapter's bind state holds the
-    // end scale, so a rebind mid-animation cannot strand a row.
-    private fun animateListRow(pos: Int, from: Float, to: Float, bounce: Boolean) {
-        listView.post {
-            val child = listView.getChildAt(pos - listView.firstVisiblePosition)
-                ?: return@post
-            child.animate().cancel()
-            child.scaleX = from
-            child.scaleY = from
-            child.animate().scaleX(to).scaleY(to)
-                .setDuration(if (bounce) 320 else 200)
-                .setInterpolator(OvershootInterpolator(if (bounce) 2.2f else 1.4f))
-                .start()
+    // Sync the panel action bar with the action-mode state
+    // (v2.1.20): the bar is the ONLY rendering of the ★ / handle
+    // strip, and this function is the only writer of its
+    // visibility — VISIBLE exactly while a row is in action mode
+    // (actionPos >= 0 and the row exists), GONE at every other
+    // time, so no path can strand it on screen.
+    private fun updateActionBar() {
+        if (!::actionBar.isInitialized) return
+        val ch = if (actionPos >= 0) groupChannels.getOrNull(actionPos) else null
+        if (ch == null) {
+            actionBar.visibility = View.GONE
+            return
         }
+        val isFav = favourites.contains(ch.name)
+        actionStarView.text = if (isFav) "★" else "☆"
+        actionStarView.setTextColor(
+            if (isFav) Color.parseColor("#FFD54F") else Color.WHITE)
+        actionStarView.background = actionIconBg(actionFocus == 1)
+        actionHandleView.background = actionIconBg(actionFocus == 2)
+        actionBar.visibility = View.VISIBLE
     }
 
-    // Open action mode on a row: the icons appear and the row
-    // bounces up to its lifted scale. Focus stays on the row
-    // (actionFocus = 0) — nothing can happen until the viewer
-    // deliberately steps Right onto an icon and presses OK there.
+    // Open action mode on a row: the action bar appears above
+    // the list with the ★ and drag-handle icons. Focus stays on
+    // the row (actionFocus = 0) — nothing can happen until the
+    // viewer deliberately steps Right onto an icon and presses
+    // OK there. (v2.1.20: no row bounce animation — the bar's
+    // appearance is the signal; the v2.1.19 row animations went
+    // out with the hand-built rows.)
     private fun enterActionMode(pos: Int) {
         if (searchActive || pos !in groupChannels.indices) return
         if (listGrabPos >= 0) return
@@ -2941,11 +2914,11 @@ class MainActivity : Activity() {
         actionFocus = 0
         adapter.notifyDataSetChanged()
         listView.setSelection(pos)
-        animateListRow(pos, 0.92f, 1.05f, bounce = true)
+        updateActionBar()
     }
 
-    // Close action mode: icons disappear, the row settles back,
-    // selection (and with it D-pad focus) stays on the same row.
+    // Close action mode: the action bar disappears, selection
+    // (and with it D-pad focus) stays on the same row.
     private fun exitActionMode() {
         if (actionPos < 0) return
         val pos = actionPos
@@ -2953,6 +2926,7 @@ class MainActivity : Activity() {
         actionFocus = 0
         adapter.notifyDataSetChanged()
         if (pos in groupChannels.indices) listView.setSelection(pos)
+        updateActionBar()
     }
 
     // Drop any open row action without side effects — used when
@@ -2965,6 +2939,11 @@ class MainActivity : Activity() {
         listGrabPos = -1
         listGrabFrom = -1
         listGrabWorking = null
+        // v2.1.20: every path that drops the row actions also
+        // drops the action bar — this is the choke point they
+        // all pass through (showList, hideList, switchGroup,
+        // goToFavourites, search takeover, digit jump).
+        updateActionBar()
     }
 
     // Right/Left inside action mode: step the action focus
@@ -2976,6 +2955,7 @@ class MainActivity : Activity() {
         actionFocus = next
         adapter.notifyDataSetChanged()
         if (actionPos in groupChannels.indices) listView.setSelection(actionPos)
+        updateActionBar()
     }
 
     // OK inside action mode. On the row itself it deliberately
@@ -3036,7 +3016,7 @@ class MainActivity : Activity() {
         groupChannels = listGrabWorking!!
         adapter.notifyDataSetChanged()
         listView.setSelection(pos)
-        animateListRow(pos, 0.92f, 1.05f, bounce = true)
+        updateActionBar()
     }
 
     // Slide the grabbed row one step inside its segment (live
@@ -3085,7 +3065,6 @@ class MainActivity : Activity() {
         listGrabFrom = -1
         refreshGroup(selectCurrent = false)
         restoreListFocusOn(chName)
-        if (pos in groupChannels.indices) animateListRow(pos, 1.05f, 1f, bounce = false)
     }
 
     // Back during a grab cancels the move: the working copy is
