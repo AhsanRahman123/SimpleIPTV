@@ -45,6 +45,7 @@ import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.ProgressBar
@@ -163,6 +164,37 @@ class MainActivity : Activity() {
     // Set by refreshGroup for the Channels section; zero in every
     // other display (the Favourites section, search results).
     private var favTopCount = 0
+    // In-list row actions (v2.1.19): HOLDING OK on a channel-list row
+    // opens ACTION MODE for that row — a ★ favourite toggle and a
+    // drag-handle reorder icon appear beside it, and NOTHING is
+    // activated by the hold itself (Pranto's anti-accident rule for
+    // slow/sticky TV remotes: the hold only SHOWS the options; a
+    // deliberate Right onto the icons and an OK on one of them is
+    // what acts). actionPos = the row in action mode (-1 = none);
+    // actionFocus = which part holds the action focus (0 = the row
+    // itself, 1 = the ★ icon, 2 = the reorder icon). Focus stays on
+    // the ListView widget throughout — the icon "focus" is a
+    // highlight drawn by the adapter and driven from
+    // dispatchKeyEvent, so the list's own focus can never be lost
+    // to another control while the mode is open.
+    private var actionPos = -1
+    private var actionFocus = 0
+    // In-list reorder (v2.1.19): the reorder icon picks the row up
+    // IN THE LIST (the Settings editors' grab mechanics, live):
+    // listGrabPos = the grabbed row (-1 = none), listGrabFrom =
+    // where it started (Back cancels the move), listGrabWorking =
+    // the displayed list while grabbed (groupChannels points at it
+    // for the duration), and [listGrabSegStart..listGrabSegEnd] =
+    // the segment it may slide within — the ★ is the only way
+    // across the favourites/plain boundary. listGrabFavSegment
+    // says which saved order a drop writes (favOrder_v1 vs the
+    // listOrder_v1 segment merge).
+    private var listGrabPos = -1
+    private var listGrabFrom = -1
+    private var listGrabWorking: MutableList<Channel>? = null
+    private var listGrabSegStart = 0
+    private var listGrabSegEnd = -1
+    private var listGrabFavSegment = false
     // The SECTION the PLAYING channel was reached through
     // ("Favourites" or SECTION_CHANNELS). Neither the OSD (the
     // readout always shows the channel-list number, v2.1.16) nor
@@ -199,7 +231,7 @@ class MainActivity : Activity() {
     private var catOrder: MutableMap<String, MutableList<String>> = mutableMapOf()
     // THE channel-list order (v2.1.16): ONE array of channel names
     // for the single plain channel list, saved from the Settings
-    // "↕ Reorder channel list" editor (prefs key "listOrder_v1").
+    // "Reorder channel list" editor (prefs key "listOrder_v1").
     // plainOrderChannels() below merges it over the raw list —
     // saved names first, unlisted channels appended in m3u order.
     //
@@ -840,7 +872,7 @@ class MainActivity : Activity() {
         panel.addView(searchBar, 0)
 
         val hint = TextView(this).apply {
-            text = "◀ ▶ = group • Hold OK = favourite ★ • Coloured button = Favourites • Info / Menu key = search"
+            text = "◀ ▶ = group • Hold OK = ★ / reorder options • Coloured button = Favourites • Info / Menu key = search"
             setTextColor(Color.parseColor("#8A94A6"))
             textSize = 16f
             setPadding(dp(6), 0, 0, dp(8))
@@ -849,7 +881,71 @@ class MainActivity : Activity() {
 
         adapter = object : ArrayAdapter<Channel>(this, android.R.layout.simple_list_item_1, mutableListOf()) {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                val v = super.getView(position, convertView, parent) as TextView
+                // Row structure (v2.1.19): a horizontal container —
+                // the channel label (weight 1) plus an ACTION STRIP
+                // (a ★ TextView and the drag-handle ImageView) that
+                // is only VISIBLE on the row in action mode. Rows
+                // are built/recycled by hand here; nothing else in
+                // the app touches row views. The strip children are
+                // never focusable — D-pad "focus" on an icon is the
+                // actionFocus highlight state, driven from
+                // dispatchKeyEvent while the ListView keeps real
+                // focus. (Touch can tap the icons directly.)
+                val row: LinearLayout
+                val label: TextView
+                val strip: LinearLayout
+                val starView: TextView
+                val handleView: ImageView
+                val existing = convertView as? LinearLayout
+                if (existing != null && existing.childCount == 2 &&
+                    existing.getChildAt(1) is LinearLayout) {
+                    row = existing
+                    label = existing.getChildAt(0) as TextView
+                    strip = existing.getChildAt(1) as LinearLayout
+                    starView = strip.getChildAt(0) as TextView
+                    handleView = strip.getChildAt(1) as ImageView
+                } else {
+                    label = TextView(this@MainActivity).apply {
+                        setTextColor(Color.WHITE)
+                        textSize = 27f
+                        gravity = Gravity.CENTER_VERTICAL
+                        setSingleLine(true)
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                    }
+                    starView = TextView(this@MainActivity).apply {
+                        textSize = 30f
+                        gravity = Gravity.CENTER
+                        isFocusable = false
+                        isFocusableInTouchMode = false
+                        contentDescription = "Favourite"
+                    }
+                    handleView = ImageView(this@MainActivity).apply {
+                        setImageResource(R.drawable.ic_drag_handle)
+                        setColorFilter(Color.WHITE)
+                        contentDescription = "Reorder"
+                        isFocusable = false
+                        isFocusableInTouchMode = false
+                    }
+                    strip = LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        addView(starView, LinearLayout.LayoutParams(dp(56), dp(56)).apply {
+                            rightMargin = dp(6)
+                        })
+                        addView(handleView, LinearLayout.LayoutParams(dp(56), dp(56)))
+                    }
+                    row = LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(14), dp(10), dp(10), dp(10))
+                        minimumHeight = dp(76)
+                        addView(label, LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                        addView(strip, LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT))
+                    }
+                }
                 val ch = getItem(position)!!
                 // Row text — ONE number space (v2.1.17): the number
                 // is the channel's position in the ONE channel list,
@@ -885,7 +981,7 @@ class MainActivity : Activity() {
                           else effectiveChannels().indexOf(ch) + 1
                 val star = if (favourites.contains(ch.name)) "★ " else ""
                 val tag = if (ch.group.isNotBlank()) " (${ch.group})" else ""
-                v.text = when {
+                label.text = when {
                     topBlockRow -> "★${position + 1} - ${ch.name}$tag"
                     // Favourites-section rows (v2.1.18): the same
                     // ★rank format — the number is the channel's
@@ -894,10 +990,53 @@ class MainActivity : Activity() {
                     !searchActive && currentGroup == "Favourites" -> "★$num - ${ch.name}$tag"
                     else -> "$num.  $star${ch.name}$tag"
                 }
-                v.setTextColor(Color.WHITE)
-                v.textSize = 27f
-                v.setPadding(dp(14), dp(15), dp(14), dp(15))
-                return v
+                // Action strip + row state (v2.1.19): the strip
+                // shows only on the action-mode row; the focused
+                // icon gets the accent chip behind it. The action
+                // row renders lifted (accent wash, scale 1.05 —
+                // the end state the entry bounce animates to, held
+                // here so recycling/rebinding can't lose it), and
+                // a grabbed row renders like the order editor's:
+                // solid accent, bold. Every bind first cancels any
+                // running animation and resets scale, so a recycled
+                // row never inherits a stale transform.
+                val inAction = !searchActive && position == actionPos
+                val grabbed = !searchActive && position == listGrabPos
+                row.animate().cancel()
+                strip.visibility = if (inAction) View.VISIBLE else View.GONE
+                if (inAction) {
+                    val isFav = favourites.contains(ch.name)
+                    starView.text = if (isFav) "★" else "☆"
+                    starView.setTextColor(
+                        if (isFav) Color.parseColor("#FFD54F") else Color.WHITE)
+                    starView.background = actionIconBg(actionFocus == 1)
+                    handleView.background = actionIconBg(actionFocus == 2)
+                    // Touch route to the same activations the
+                    // remote reaches via Right + OK.
+                    starView.setOnClickListener { activateActionStar(position) }
+                    handleView.setOnClickListener { activateActionReorder(position) }
+                }
+                when {
+                    grabbed -> {
+                        row.setBackgroundColor(Color.parseColor("#42A5F5"))
+                        label.typeface = Typeface.DEFAULT_BOLD
+                        row.scaleX = 1.05f
+                        row.scaleY = 1.05f
+                    }
+                    inAction -> {
+                        row.setBackgroundColor(Color.parseColor("#6642A5F5"))
+                        label.typeface = Typeface.DEFAULT_BOLD
+                        row.scaleX = 1.05f
+                        row.scaleY = 1.05f
+                    }
+                    else -> {
+                        row.setBackgroundColor(Color.TRANSPARENT)
+                        label.typeface = Typeface.DEFAULT
+                        row.scaleX = 1f
+                        row.scaleY = 1f
+                    }
+                }
+                return row
             }
         }
         listView = ListView(this).apply {
@@ -906,6 +1045,15 @@ class MainActivity : Activity() {
             divider = null
             isFocusable = true
             setOnItemClickListener { _, _, pos, _ ->
+                // Row actions own plain clicks while open (v2.1.19):
+                // a tap during an in-list grab drops the row where
+                // it is; a tap while action mode is open just
+                // closes the mode. Neither plays a channel — on a
+                // remote these paths never see a click at all,
+                // because dispatchKeyEvent consumes OK while a mode
+                // is open; this guard is the touch twin.
+                if (listGrabPos >= 0) { dropListGrab(); return@setOnItemClickListener }
+                if (actionPos >= 0) { exitActionMode(); return@setOnItemClickListener }
                 val ch = groupChannels.getOrNull(pos) ?: return@setOnItemClickListener
                 hideList()
                 // Picked from the section on screen: that section is
@@ -918,20 +1066,27 @@ class MainActivity : Activity() {
             }
             setOnItemLongClickListener { _, _, pos, _ ->
                 val ch = groupChannels.getOrNull(pos) ?: return@setOnItemLongClickListener true
-                if (currentGroup == "Favourites" && !searchActive) {
-                    // v2.1.13: hold-OK on a favourite NO LONGER
-                    // removes it. On a TV with a sticky/worn remote
-                    // a plain OK press can register as a hold, and
-                    // favourites were vanishing by accident (it
-                    // happened to Pranto). The hold now opens the
-                    // reorder editor instead; removal lives there,
-                    // behind a deliberate Delete press, and only
-                    // persists on that editor's Save. Adding from
-                    // the home sections (toggleFavourite) is
-                    // unchanged, and search results still toggle.
-                    showFavOrderEditor()
-                } else {
+                if (searchActive) {
+                    // Search results keep the direct hold-OK toggle
+                    // they have always had (unchanged in v2.1.19).
                     toggleFavourite(ch)
+                } else {
+                    // v2.1.19: hold-OK in a list row — All Channels
+                    // AND the Favourites section alike — now opens
+                    // the row's ACTION MODE (★ toggle + drag-handle
+                    // reorder beside the row) instead of acting
+                    // directly. The hold itself changes NOTHING:
+                    // on a TV with a slow/sticky remote an
+                    // accidental hold costs one Back press, never a
+                    // lost favourite (the v2.1.13 accident that
+                    // removed editor-opening from this gesture is
+                    // designed out the same way — the deliberate
+                    // step moved INTO the list: Right onto the
+                    // icons, then OK on one). This replaces both
+                    // old behaviours (direct toggle in the home
+                    // sections; open-the-editor in Favourites). The
+                    // Settings editors remain as the other route.
+                    enterActionMode(pos)
                 }
                 true
             }
@@ -1080,7 +1235,7 @@ class MainActivity : Activity() {
         // there are no category sections anymore). His order then
         // governs the list, the numbers, digit jumps and zapping
         // everywhere.
-        val catOrderBtn = settingsBtn("↕  Reorder channel list")
+        val catOrderBtn = settingsBtn("Reorder channel list")
         catOrderBtn.setOnClickListener { showChannelListOrderEditor() }
         settingsPanel.addView(catOrderBtn, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
@@ -2029,9 +2184,8 @@ class MainActivity : Activity() {
             // the combined list's top block — invalidate its cache.
             invalidateOrderCache()
             settingsStatus.text = ""
-            // If the editor was opened from the Favourites section
-            // (hold-OK there), refresh that list so the new
-            // order/removals are what is on screen.
+            // If the channel list is on screen behind Settings,
+            // refresh it so the new order/removals are what shows.
             if (listVisible && !searchActive) refreshGroup(selectCurrent = false)
         }
     }
@@ -2596,6 +2750,7 @@ class MainActivity : Activity() {
 
     private fun showList() {
         if (channels.isEmpty()) return
+        clearRowActions()
         listVisible = true
         // v2.1.18: whenever the list is opened fresh (cold start, or
         // reopened from fullscreen) it lands on All Channels, AT
@@ -2622,6 +2777,7 @@ class MainActivity : Activity() {
     }
 
     private fun hideList() {
+        clearRowActions()
         resetSearch()
         listVisible = false
         panel.visibility = View.GONE
@@ -2656,6 +2812,7 @@ class MainActivity : Activity() {
     private fun switchGroup(delta: Int) {
         // Switching category leaves search behind: any filter is
         // cleared and the switch lands on the target category's list.
+        clearRowActions()
         resetSearch()
         val groups = availableGroups()
         if (groups.isEmpty()) return
@@ -2699,6 +2856,25 @@ class MainActivity : Activity() {
     }
 
     private fun toggleFavourite(ch: Channel) {
+        // Focus bookkeeping BEFORE the refresh (v2.1.19, the
+        // search-box jump fix): the refresh below recycles every
+        // row view and drops the ListView's selection; every other
+        // refresh path in the app (switchGroup, goToFavourites)
+        // re-asserts list focus afterwards via focusListRow(), but
+        // this one never did — so after a hold-OK favourite toggle
+        // the framework's focus search promoted the panel's only
+        // other focusable control, the search EditText, and its
+        // focus gain raised the soft keyboard (Pranto's field
+        // report: favouriting threw him into the search box and he
+        // had to navigate back down for every channel). Remember
+        // whether the LIST held focus and where the selection sat;
+        // after the refresh, focus is restored onto the CHANNEL's
+        // row (it may have moved between the top block and the
+        // plain segment), or — when the channel left the displayed
+        // section (unfavouriting from the Favourites section) —
+        // onto the neighbouring row where it sat.
+        val listHadFocus = listView.hasFocus()
+        val prevPos = listView.selectedItemPosition
         if (favourites.contains(ch.name)) favourites.remove(ch.name) else favourites.add(ch.name)
         prefs.edit().putStringSet("favs", favourites).apply()
         // v2.1.18: the favourites set feeds the combined list —
@@ -2710,7 +2886,233 @@ class MainActivity : Activity() {
         // otherwise the current category list is refreshed as before.
         if (searchActive) refreshSearchResults(keepSelection = true)
         else refreshGroup(selectCurrent = false)
+        if (listHadFocus && listVisible && !settingsVisible) {
+            listView.post {
+                if (!listVisible || settingsVisible) return@post
+                var pos = groupChannels.indexOf(ch)
+                if (pos < 0) pos = minOf(prevPos, adapter.count - 1).coerceAtLeast(0)
+                hideKeyboard()
+                listView.requestFocus()
+                if (adapter.count > 0) listView.setSelection(pos)
+            }
+        }
         showOsd(if (favourites.contains(ch.name)) "★ Added to Favourites: ${ch.name}" else "Removed from Favourites: ${ch.name}")
+    }
+
+    // ---------- In-list row actions (v2.1.19) ----------
+
+    // The chip drawn behind the action icon that currently holds
+    // the action focus: a rounded accent fill; unfocused icons sit
+    // on a fully transparent chip of the same shape.
+    private fun actionIconBg(focused: Boolean): Drawable {
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(10).toFloat()
+            setColor(if (focused) Color.parseColor("#42A5F5") else Color.TRANSPARENT)
+        }
+    }
+
+    // Animate the visible row view at [pos] between two scales —
+    // the same bounce language as the order editor's grabRow
+    // (OvershootInterpolator); the adapter's bind state holds the
+    // end scale, so a rebind mid-animation cannot strand a row.
+    private fun animateListRow(pos: Int, from: Float, to: Float, bounce: Boolean) {
+        listView.post {
+            val child = listView.getChildAt(pos - listView.firstVisiblePosition)
+                ?: return@post
+            child.animate().cancel()
+            child.scaleX = from
+            child.scaleY = from
+            child.animate().scaleX(to).scaleY(to)
+                .setDuration(if (bounce) 320 else 200)
+                .setInterpolator(OvershootInterpolator(if (bounce) 2.2f else 1.4f))
+                .start()
+        }
+    }
+
+    // Open action mode on a row: the icons appear and the row
+    // bounces up to its lifted scale. Focus stays on the row
+    // (actionFocus = 0) — nothing can happen until the viewer
+    // deliberately steps Right onto an icon and presses OK there.
+    private fun enterActionMode(pos: Int) {
+        if (searchActive || pos !in groupChannels.indices) return
+        if (listGrabPos >= 0) return
+        actionPos = pos
+        actionFocus = 0
+        adapter.notifyDataSetChanged()
+        listView.setSelection(pos)
+        animateListRow(pos, 0.92f, 1.05f, bounce = true)
+    }
+
+    // Close action mode: icons disappear, the row settles back,
+    // selection (and with it D-pad focus) stays on the same row.
+    private fun exitActionMode() {
+        if (actionPos < 0) return
+        val pos = actionPos
+        actionPos = -1
+        actionFocus = 0
+        adapter.notifyDataSetChanged()
+        if (pos in groupChannels.indices) listView.setSelection(pos)
+    }
+
+    // Drop any open row action without side effects — used when
+    // the list's content is replaced wholesale by another route
+    // (section switch, colour jump, digit jump, search takeover,
+    // list close), so a stale mode can never point at a new row.
+    private fun clearRowActions() {
+        actionPos = -1
+        actionFocus = 0
+        listGrabPos = -1
+        listGrabFrom = -1
+        listGrabWorking = null
+    }
+
+    // Right/Left inside action mode: step the action focus
+    // row -> ★ -> handle (and back). Hard stops at both ends.
+    private fun moveActionFocus(delta: Int) {
+        if (actionPos < 0) return
+        val next = (actionFocus + delta).coerceIn(0, 2)
+        if (next == actionFocus) return
+        actionFocus = next
+        adapter.notifyDataSetChanged()
+        if (actionPos in groupChannels.indices) listView.setSelection(actionPos)
+    }
+
+    // OK inside action mode. On the row itself it deliberately
+    // does NOTHING (the anti-accident guard: a stray OK after an
+    // accidental hold is inert). On the ★ it toggles the
+    // favourite; on the handle it picks the row up for reorder.
+    private fun activateActionIcon() {
+        val pos = actionPos
+        if (pos < 0) return
+        when (actionFocus) {
+            1 -> activateActionStar(pos)
+            2 -> activateActionReorder(pos)
+            else -> { /* row level: inert by design */ }
+        }
+    }
+
+    // The ★ activation (remote OK and touch tap land here): the
+    // mode closes and the toggle runs — toggleFavourite's own
+    // focus restore lands the viewer on the channel's row at its
+    // new position (top block or plain segment), or on the
+    // neighbouring row when it left the Favourites section.
+    private fun activateActionStar(pos: Int) {
+        val ch = groupChannels.getOrNull(pos) ?: run { exitActionMode(); return }
+        exitActionMode()
+        toggleFavourite(ch)
+    }
+
+    // The reorder activation (remote OK and touch tap land here):
+    // pick the row up IN THE LIST. The segment it may slide
+    // within is decided by where it sits — the top block /
+    // Favourites section is the favourites segment; below the
+    // block is the plain segment — and the ★ stays the only way
+    // across that boundary.
+    private fun activateActionReorder(pos: Int) {
+        if (pos !in groupChannels.indices) { exitActionMode(); return }
+        val favSegment: Boolean
+        val segStart: Int
+        val segEnd: Int
+        when {
+            currentGroup == "Favourites" -> {
+                favSegment = true; segStart = 0; segEnd = groupChannels.size - 1
+            }
+            pos < favTopCount -> {
+                favSegment = true; segStart = 0; segEnd = favTopCount - 1
+            }
+            else -> {
+                favSegment = false; segStart = favTopCount; segEnd = groupChannels.size - 1
+            }
+        }
+        actionPos = -1
+        actionFocus = 0
+        listGrabPos = pos
+        listGrabFrom = pos
+        listGrabSegStart = segStart
+        listGrabSegEnd = segEnd
+        listGrabFavSegment = favSegment
+        listGrabWorking = groupChannels.toMutableList()
+        groupChannels = listGrabWorking!!
+        adapter.notifyDataSetChanged()
+        listView.setSelection(pos)
+        animateListRow(pos, 0.92f, 1.05f, bounce = true)
+    }
+
+    // Slide the grabbed row one step inside its segment (live
+    // swap + renumber, exactly the order editor's motion). Hard
+    // stops at the segment edges — no wrap, no boundary crossing.
+    private fun slideListGrab(delta: Int) {
+        val working = listGrabWorking ?: return
+        if (listGrabPos < 0) return
+        val next = listGrabPos + delta
+        if (next < listGrabSegStart || next > listGrabSegEnd) return
+        val tmp = working[listGrabPos]
+        working[listGrabPos] = working[next]
+        working[next] = tmp
+        listGrabPos = next
+        adapter.clear()
+        adapter.addAll(working)
+        adapter.notifyDataSetChanged()
+        listView.setSelection(next)
+    }
+
+    // Drop the grabbed row: persist its segment through the SAME
+    // stores the Settings editors write (favourites segment ->
+    // favOrder_v1 verbatim; plain segment -> the listOrder_v1
+    // merge from showChannelListOrderEditor's Save), then refresh
+    // and land focus on the channel at its final position.
+    private fun dropListGrab() {
+        val working = listGrabWorking ?: return
+        val pos = listGrabPos
+        val segNames = (listGrabSegStart..listGrabSegEnd).map { working[it].name }
+        if (listGrabFavSegment) {
+            favOrder = segNames.toMutableList()
+            persistFavOrder()
+        } else {
+            val segIter = segNames.iterator()
+            val merged = listOrder.map { name ->
+                if (favourites.contains(name) || !segIter.hasNext()) name else segIter.next()
+            }.toMutableList()
+            for (n in segNames) if (n !in merged) merged.add(n)
+            listOrder = merged
+            persistListOrder()
+        }
+        invalidateOrderCache()
+        val chName = working.getOrNull(pos)?.name
+        listGrabWorking = null
+        listGrabPos = -1
+        listGrabFrom = -1
+        refreshGroup(selectCurrent = false)
+        restoreListFocusOn(chName)
+        if (pos in groupChannels.indices) animateListRow(pos, 1.05f, 1f, bounce = false)
+    }
+
+    // Back during a grab cancels the move: the working copy is
+    // discarded, the persisted order (untouched) is re-displayed,
+    // and focus lands back on the grabbed channel at its original
+    // position.
+    private fun cancelListGrab() {
+        if (listGrabPos < 0) return
+        val chName = listGrabWorking?.getOrNull(listGrabPos)?.name
+        listGrabWorking = null
+        listGrabPos = -1
+        listGrabFrom = -1
+        refreshGroup(selectCurrent = false)
+        restoreListFocusOn(chName)
+    }
+
+    // Posted selection + focus onto a channel's row in the
+    // currently displayed list (shared by the grab drop/cancel).
+    private fun restoreListFocusOn(chName: String?) {
+        if (chName == null) return
+        listView.post {
+            if (!listVisible || settingsVisible) return@post
+            val pos = groupChannels.indexOfFirst { it.name == chName }
+            if (pos < 0) return@post
+            listView.requestFocus()
+            listView.setSelection(pos)
+        }
     }
 
     // Colour-button target (v2.1.7): land on the Favourites section with
@@ -2720,6 +3122,7 @@ class MainActivity : Activity() {
     // explains how to add channels.
     private fun goToFavourites() {
         if (channels.isEmpty()) return
+        clearRowActions()
         resetSearch()
         if (!listVisible) {
             listVisible = true
@@ -2796,6 +3199,9 @@ class MainActivity : Activity() {
     }
 
     private fun refreshSearchResults(keepSelection: Boolean = false) {
+        // Search takes over the displayed list; any open row
+        // action belongs to the section list and is dropped.
+        clearRowActions()
         val q = searchQuery
         // Search results follow the channel list (v2.1.16): the
         // one list, in his order — search spans all channels.
@@ -3383,6 +3789,7 @@ class MainActivity : Activity() {
     // row — no adjustment needed.)
     private fun showDigitJumpInList() {
         if (!listVisible) return
+        clearRowActions()
         resetSearch()
         currentGroup = SECTION_CHANNELS
         refreshGroup(selectCurrent = true)
@@ -3443,7 +3850,11 @@ class MainActivity : Activity() {
             event.keyCode == KeyEvent.KEYCODE_PROG_GREEN ||
             event.keyCode == KeyEvent.KEYCODE_PROG_YELLOW ||
             event.keyCode == KeyEvent.KEYCODE_PROG_BLUE) {
-            if (down && event.repeatCount == 0 && digitBuffer.isEmpty()) goToFavourites()
+            // While a row action is open (v2.1.19) the colour keys
+            // are inert: leaving the list mid-grab would orphan the
+            // working copy. Back out of the mode first.
+            if (down && event.repeatCount == 0 && digitBuffer.isEmpty() &&
+                actionPos < 0 && listGrabPos < 0) goToFavourites()
             return true
         }
         // Search triggers (v2.1.7): the whole SEARCH_TRIGGER_KEYS family
@@ -3459,10 +3870,67 @@ class MainActivity : Activity() {
         // colour keys. In the shortcut picker dialog, the dialog's own
         // key listener gives these keys the same job for its field.
         if (event.keyCode in SEARCH_TRIGGER_KEYS) {
-            if (down && event.repeatCount == 0 && digitBuffer.isEmpty()) onSearchTrigger()
+            if (down && event.repeatCount == 0 && digitBuffer.isEmpty() &&
+                actionPos < 0 && listGrabPos < 0) onSearchTrigger()
             return true
         }
         if (listVisible) {
+            // In-list row actions (v2.1.19) own the navigation keys
+            // while open — BEFORE the plain list handling below, so
+            // Left/Right can't switch the section out from under an
+            // open mode and Up/Down can't scroll away from it.
+            // Focus never leaves the ListView widget in these modes;
+            // everything here is selection + state, which is also
+            // why the search box can never steal focus from them.
+            if (listGrabPos >= 0) {
+                when (event.keyCode) {
+                    KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_CHANNEL_UP -> {
+                        if (down) slideListGrab(-1)
+                        return true
+                    }
+                    KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_CHANNEL_DOWN -> {
+                        if (down) slideListGrab(1)
+                        return true
+                    }
+                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
+                    KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                        if (down && event.repeatCount == 0) dropListGrab()
+                        return true
+                    }
+                    KeyEvent.KEYCODE_BACK -> {
+                        if (down) cancelListGrab()
+                        return true
+                    }
+                    KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> return true
+                    else -> return super.dispatchKeyEvent(event)
+                }
+            }
+            if (actionPos >= 0) {
+                when (event.keyCode) {
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                        if (down && event.repeatCount == 0) moveActionFocus(1)
+                        return true
+                    }
+                    KeyEvent.KEYCODE_DPAD_LEFT -> {
+                        if (down && event.repeatCount == 0) moveActionFocus(-1)
+                        return true
+                    }
+                    // Up/Down are swallowed: the mode must be used
+                    // or Backed out of, never scrolled away from.
+                    KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN,
+                    KeyEvent.KEYCODE_CHANNEL_UP, KeyEvent.KEYCODE_CHANNEL_DOWN -> return true
+                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
+                    KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                        if (down && event.repeatCount == 0) activateActionIcon()
+                        return true
+                    }
+                    KeyEvent.KEYCODE_BACK -> {
+                        if (down) exitActionMode()
+                        return true
+                    }
+                    else -> return super.dispatchKeyEvent(event)
+                }
+            }
             when (event.keyCode) {
                 KeyEvent.KEYCODE_DPAD_LEFT -> { if (down) switchGroup(-1); return true }
                 KeyEvent.KEYCODE_DPAD_RIGHT -> { if (down) switchGroup(1); return true }

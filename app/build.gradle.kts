@@ -22,8 +22,8 @@ android {
         applicationId = "com.ahad.simpleiptv"
         minSdk = 21
         targetSdk = 34
-        versionCode = 23
-        versionName = "2.1.18"
+        versionCode = 24
+        versionName = "2.1.19"
     }
 
     signingConfigs {

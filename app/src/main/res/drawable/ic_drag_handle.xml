@@ -1,0 +1,34 @@
+<!-- Reorder / drag-handle icon (v2.1.19): three stacked horizontal bars
+     with small up/down arrowheads. Replaces the "↕" text glyph, which
+     Pranto read as a %-like symbol and rejected. Drawn as a real vector
+     drawable so it renders identically on every TV (no font dependence).
+     Geometry (48x48 viewport): up triangle y 4..11, bars y 15..19 /
+     22..26 / 29..33 (stadium-capped, x 13..35), down triangle y 37..44.
+     Fill is white; tint via ImageView (imageTintList / colorFilter) to
+     match the action strip's focus treatment. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="48"
+    android:viewportHeight="48">
+    <!-- up arrowhead -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M24,4 L30,11 L18,11 Z" />
+    <!-- bar 1 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M15,15 L33,15 A2,2 0 0 1 35,17 A2,2 0 0 1 33,19 L15,19 A2,2 0 0 1 13,17 A2,2 0 0 1 15,15 Z" />
+    <!-- bar 2 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M15,22 L33,22 A2,2 0 0 1 35,24 A2,2 0 0 1 33,26 L15,26 A2,2 0 0 1 13,24 A2,2 0 0 1 15,22 Z" />
+    <!-- bar 3 -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M15,29 L33,29 A2,2 0 0 1 35,31 A2,2 0 0 1 33,33 L15,33 A2,2 0 0 1 13,31 A2,2 0 0 1 15,29 Z" />
+    <!-- down arrowhead -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M24,44 L30,37 L18,37 Z" />
+</vector>
