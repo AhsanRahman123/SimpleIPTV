@@ -837,25 +837,30 @@ class MainActivity : Activity() {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                 val v = super.getView(position, convertView, parent) as TextView
                 val ch = getItem(position)!!
-                // Row text: "<number>  <★ if favourite><name> (<tag>)".
-                // ONE number space (v2.1.17): the number is the
-                // channel's position in the ONE channel list, in
-                // every section — while browsing All Channels the
+                // Row text — ONE number space (v2.1.17): the number
+                // is the channel's position in the ONE channel list,
+                // in every section — while browsing All Channels the
                 // adapter holds that list in order, so the row
                 // position IS the number; in the Favourites section
                 // and in search results the number is looked up in
                 // the channel list, so a favourite shows the same
                 // number here as everywhere else (it is also the
-                // number to type to reach it). The star marks
-                // favourites (every Favourites-section row has
-                // one). The tag is the channel's own type from the
-                // m3u group — permanent; only the number moves
-                // when the list is reordered.
+                // number to type to reach it). All Channels and
+                // search rows: "<number>  <★ if favourite><name>
+                // (<tag>)". Favourites-section rows lead with the
+                // star instead — "★ <number>  <name> (<tag>)" — the
+                // star is that section's bullet marker (like the
+                // dot in a note app's checklist), and no
+                // Favourites-position number appears anywhere. The
+                // tag is the channel's own type from the m3u group
+                // — permanent; only the number moves when the list
+                // is reordered.
                 val num = if (!searchActive && currentGroup == SECTION_CHANNELS) position + 1
                           else effectiveChannels().indexOf(ch) + 1
                 val star = if (favourites.contains(ch.name)) "★ " else ""
                 val tag = if (ch.group.isNotBlank()) " (${ch.group})" else ""
-                v.text = "$num.  $star${ch.name}$tag"
+                v.text = if (!searchActive && currentGroup == "Favourites") "★ $num  ${ch.name}$tag"
+                         else "$num.  $star${ch.name}$tag"
                 v.setTextColor(Color.WHITE)
                 v.textSize = 27f
                 v.setPadding(dp(14), dp(15), dp(14), dp(15))
