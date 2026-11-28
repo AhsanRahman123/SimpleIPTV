@@ -74,9 +74,17 @@ class MainActivity : Activity() {
 
     companion object {
         const val REMOTE_LIST_URL = "https://raw.githubusercontent.com/AhsanRahman123/SimpleIPTV/main/channels.m3u"
-        // Categories are TYPES now (v2.1.4), not countries. A category with
-        // no channels in the current list simply does not appear.
+        // Categories are TYPES (v2.1.4), not countries. Since v2.1.16
+        // they are no longer navigation sections — each channel just
+        // carries its type as a permanent tag ("Zee Bangla
+        // (Entertainment)") — and this fixed sequence survives only
+        // as the category order of the one-time listOrder_v1
+        // migration (and as the backup file's known-category set).
         val GROUP_ORDER = listOf("Favourites", "News", "Entertainment", "Movies", "Sports", "Islamic", "Music")
+        // The list's two sections (v2.1.16): "Favourites" and the one
+        // plain channel list, whose section id is SECTION_CHANNELS
+        // (its on-screen title is "All Channels").
+        const val SECTION_CHANNELS = "Channels"
         // Typing this 4-digit sequence during fullscreen viewing opens the
         // hidden Settings screen (remapping). It never jumps to a channel.
         const val SETTINGS_CODE = "7612"
@@ -149,14 +157,16 @@ class MainActivity : Activity() {
     private var listVisible = false
     private var currentGroup = "Favourites"
     private var groupChannels: List<Channel> = emptyList()
-    // The category context the PLAYING channel was reached through
-    // (v2.1.15, per-category numbering): the OSD number and the
-    // digit-jump context are positions inside THIS section. A
-    // channel picked in Favourites keeps "Favourites" here, so its
-    // number is its Favourites position; a channel reached by zap,
-    // digit shortcut or failover takes its home category. Updated
-    // inside playChannel only — see its context rule there.
-    private var playContextGroup: String = "News"
+    // The SECTION the PLAYING channel was reached through
+    // ("Favourites" or SECTION_CHANNELS). Since v2.1.16 the OSD no
+    // longer reads it — the readout always shows the channel-list
+    // number — but two things still start from it: a fullscreen
+    // digit jump resolves inside this section, and zapping steps
+    // from this section's slot of the playing channel (a favourite
+    // reached via Favourites steps from its Favourites slot, not
+    // its channel-list slot). Updated inside playChannel only —
+    // see its context rule there.
+    private var playContextSection: String = SECTION_CHANNELS
 
     // Channel search (v2.1.7): a search state inside the list panel. While
     // it is active, groupChannels holds the cross-category name matches
@@ -176,14 +186,21 @@ class MainActivity : Activity() {
     // favourites SET above ("favs" in prefs) is not touched by this.
     private var favOrder: MutableList<String> = mutableListOf()
     // Custom per-category channel order (v2.1.13): category name ->
-    // channel names in HIS order, saved from the Settings "Reorder
-    // channels" editor. Alphabetical (m3u) order no longer governs
-    // anything: effectiveChannels() below is the single ordered
-    // pipeline the list order, digit jumps and zapping all consume.
-    // (The NUMBERS shown are per-category since v2.1.15 — see
-    // playContextGroup.) effCache is that pipeline, rebuilt whenever
-    // the channel list or a saved order changes.
+    // channel names in HIS order. LEGACY since v2.1.16: the type
+    // sections are gone, and this map is now read ONLY by the
+    // one-time listOrder_v1 migration (and still carried in
+    // backups, as before). Nothing else consumes it.
     private var catOrder: MutableMap<String, MutableList<String>> = mutableMapOf()
+    // THE channel-list order (v2.1.16): ONE array of channel names
+    // for the single plain channel list, saved from the Settings
+    // "↕ Reorder channel list" editor (prefs key "listOrder_v1").
+    // effectiveChannels() below merges it over the raw list — saved
+    // names first, unlisted channels appended in m3u order — and
+    // that merged list is what the channel list displays, what the
+    // numbers count, what search follows and what zapping walks.
+    // effCache is that merged list, rebuilt whenever the channel
+    // list or the saved order changes.
+    private var listOrder: MutableList<String> = mutableListOf()
     private var effCache: List<Channel>? = null
 
     // watchdog state
@@ -274,6 +291,10 @@ class MainActivity : Activity() {
         loadCatOrder()
 
         channels = loadBestLocalList()
+        // The single channel-list order (v2.1.16) — on the first
+        // run of this version it migrates from the per-category
+        // arrangement in effect (see loadListOrder).
+        loadListOrder()
         // One-line dump of the persisted state this run actually
         // consumed (keys + sizes only), so an exported log shows
         // exactly what a post-restart run loaded vs a fresh install.
@@ -288,12 +309,14 @@ class MainActivity : Activity() {
         startStallWatchdog()
 
         val startIdx = findStartChannel()
-        // The deterministic start's numbering context (v2.1.15): a
-        // start on the first favourite is a Favourites-context play
-        // ("1 <name>"); otherwise the channel's home category.
-        playChannel(startIdx, 0, contextGroup =
+        // The deterministic start's arrival section (v2.1.16): a
+        // start on the first favourite is a Favourites arrival;
+        // otherwise the channel-list section. (Only the digit/zap
+        // context reads this — the OSD always shows the
+        // channel-list number.)
+        playChannel(startIdx, 0, contextSection =
             if (orderedFavouriteChannels().isNotEmpty()) "Favourites"
-            else channels.getOrNull(startIdx)?.group)
+            else SECTION_CHANNELS)
         fetchRemoteList()
     }
 
@@ -812,19 +835,25 @@ class MainActivity : Activity() {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                 val v = super.getView(position, convertView, parent) as TextView
                 val ch = getItem(position)!!
-                // The number shown is the channel's position WITHIN
-                // its category, in HIS order (v2.1.15) — every
-                // category numbers from 1, so the number matches the
-                // reorder editors and the digit jumps. While browsing
-                // a section, the adapter holds exactly that section's
-                // channels in order, so the row position IS the
-                // number; search results span categories, so there
-                // the number is the position in the channel's home
-                // category.
-                val num = if (searchActive) categoryChannels(ch.group).indexOf(ch) + 1
+                // Row text (v2.1.16): "<number>  <★ if favourite><name> (<tag>)".
+                // The number is the channel's position in the ONE
+                // channel list — while browsing that section the
+                // adapter holds the list in order, so the row
+                // position IS the number; search results span the
+                // whole list, so there the number is looked up in
+                // it. Favourites-section rows are unchanged from
+                // before: the number is the Favourites position,
+                // the star shows (every row there is a favourite),
+                // and there is no tag — the section itself already
+                // says what they are. The tag is the channel's own
+                // type from the m3u group — permanent; only the
+                // number moves when the list is reordered.
+                val num = if (searchActive) effectiveChannels().indexOf(ch) + 1
                           else position + 1
                 val star = if (favourites.contains(ch.name)) "★ " else ""
-                v.text = "$num.  $star${ch.name}"
+                val tag = if (!searchActive && currentGroup == "Favourites") ""
+                          else if (ch.group.isNotBlank()) " (${ch.group})" else ""
+                v.text = "$num.  $star${ch.name}$tag"
                 v.setTextColor(Color.WHITE)
                 v.textSize = 27f
                 v.setPadding(dp(14), dp(15), dp(14), dp(15))
@@ -840,11 +869,12 @@ class MainActivity : Activity() {
                 val ch = groupChannels.getOrNull(pos) ?: return@setOnItemClickListener
                 hideList()
                 // Picked from the section on screen: that section is
-                // the channel's numbering context (v2.1.15). Search
-                // results pass no context — the channel takes its
-                // home category.
+                // the channel's arrival context (v2.1.16) — the
+                // fullscreen digit jumps and the zap starting slot
+                // read it. Search results pass no context, which
+                // defaults to the channel-list section.
                 playChannel(channels.indexOf(ch), 0,
-                    contextGroup = if (searchActive) null else currentGroup)
+                    contextSection = if (searchActive) null else currentGroup)
             }
             setOnItemLongClickListener { _, _, pos, _ ->
                 val ch = groupChannels.getOrNull(pos) ?: return@setOnItemLongClickListener true
@@ -1005,12 +1035,13 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(10) })
 
-        // Per-category channel order (v2.1.13): pick a category,
-        // then arrange its channels with the same grab-and-move
-        // editor. His order then governs the list, the numbers,
-        // digit jumps and zapping everywhere.
-        val catOrderBtn = settingsBtn("↕  Reorder channels")
-        catOrderBtn.setOnClickListener { showCategoryOrderPicker() }
+        // Channel-list order (v2.1.16): ONE plain list, arranged
+        // with the same grab-and-move editor (no category picker —
+        // there are no category sections anymore). His order then
+        // governs the list, the numbers, digit jumps and zapping
+        // everywhere.
+        val catOrderBtn = settingsBtn("↕  Reorder channel list")
+        catOrderBtn.setOnClickListener { showChannelListOrderEditor() }
         settingsPanel.addView(catOrderBtn, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(10) })
@@ -1106,13 +1137,37 @@ class MainActivity : Activity() {
         prefs.edit().putString("catOrder_v1", obj.toString()).apply()
     }
 
+    // Channel-list order storage (v2.1.16): channel names, one per
+    // line, in prefs key "listOrder_v1" — the same plain-text style
+    // as favOrder_v1. On the FIRST run of v2.1.16 the key is absent:
+    // the single list is then seeded from the arrangement in effect
+    // at that moment — the categories in their fixed GROUP_ORDER
+    // sequence, each in its catOrder_v1 effective order (exactly
+    // what the old flattened pipeline showed) — and persisted, so
+    // his existing arrangement carries over unchanged and the
+    // per-category orders are never consulted again.
+    private fun loadListOrder() {
+        if (prefs.contains("listOrder_v1")) {
+            listOrder = (prefs.getString("listOrder_v1", "") ?: "")
+                .lines().map { it.trim() }.filter { it.isNotEmpty() }.toMutableList()
+        } else {
+            listOrder = legacyEffectiveChannels().map { it.name }.toMutableList()
+            persistListOrder()
+        }
+    }
+
+    private fun persistListOrder() {
+        prefs.edit().putString("listOrder_v1", listOrder.joinToString("\n")).apply()
+    }
+
     private fun invalidateOrderCache() { effCache = null }
 
-    // One category's channels in the effective order: his saved
-    // order first (names no longer in the category drop out
-    // silently), then any channel not yet in the saved order
-    // appended in channels.m3u order — so a list update never loses
-    // his arrangement; new channels land at their category's end.
+    // One category's channels in its catOrder_v1 effective order:
+    // his saved order first (names no longer in the category drop
+    // out silently), then any channel not yet in the saved order
+    // appended in channels.m3u order. LEGACY since v2.1.16 — read
+    // only by legacyEffectiveChannels() below, for the one-time
+    // listOrder_v1 migration.
     private fun categoryChannels(group: String): List<Channel> {
         val inGroup = channels.filter { it.group == group }
         if (inGroup.isEmpty()) return inGroup
@@ -1128,16 +1183,14 @@ class MainActivity : Activity() {
         return result
     }
 
-    // THE ordered pipeline (v2.1.13): every channel, in category
-    // order (GROUP_ORDER, Favourites excluded — it is a virtual
-    // section, not a category), each category in its effective
-    // order above. List display order, Up/Down + CH+/CH− zapping
-    // sequence, search ordering and the start channel read THIS —
-    // never the raw parsed list. (Numbering is per-category since
-    // v2.1.15: positions are taken inside channelsInGroup(), not
-    // inside this flattened list.)
-    private fun effectiveChannels(): List<Channel> {
-        effCache?.let { return it }
+    // The pre-v2.1.16 ordered pipeline (v2.1.13): every channel, in
+    // category order (GROUP_ORDER, Favourites excluded — it was a
+    // virtual section, not a category), each category in its
+    // catOrder_v1 effective order. Kept ONLY to seed the one-time
+    // listOrder_v1 migration in loadListOrder() — nothing else
+    // reads it, so the migrated list is pixel-for-pixel the
+    // arrangement the old pipeline produced.
+    private fun legacyEffectiveChannels(): List<Channel> {
         val result = mutableListOf<Channel>()
         for (g in GROUP_ORDER) {
             if (g == "Favourites") continue
@@ -1147,6 +1200,27 @@ class MainActivity : Activity() {
         // shipped list): those channels keep their m3u order at the
         // end rather than vanishing.
         for (ch in channels) if (!result.contains(ch)) result.add(ch)
+        return result
+    }
+
+    // THE channel list (v2.1.16): every channel, in HIS single-list
+    // order — the saved listOrder_v1 names first (names no longer
+    // in the list drop out silently), then any channel not in the
+    // saved order appended in channels.m3u order, so a list update
+    // never loses his arrangement and new channels land at the
+    // end. The channel-list display, the row/OSD numbers, the
+    // digit jumps, search ordering, the favourites tail order and
+    // the start channel all read THIS — never the raw parsed list.
+    private fun effectiveChannels(): List<Channel> {
+        effCache?.let { return it }
+        val byName = channels.associateBy { it.name }
+        val added = mutableSetOf<String>()
+        val result = mutableListOf<Channel>()
+        for (name in listOrder) {
+            val ch = byName[name]
+            if (ch != null && added.add(name)) result.add(ch)
+        }
+        for (ch in channels) if (added.add(ch.name)) result.add(ch)
         effCache = result
         return result
     }
@@ -1159,6 +1233,7 @@ class MainActivity : Activity() {
     //     "favouriteOrder":[channel names, the favOrder_v1 list],
     //     "shortcuts":     {"5": "Zee Bangla", ...},
     //     "categoryOrder": {"News": [names…], ...}   (v2.1.13, optional),
+    //     "listOrder":     [channel names, the listOrder_v1 list]  (v2.1.16, optional),
     //     "lastChannel":   "Zee Bangla"        (omitted if none) }
     // Export reads the live in-memory state; import validates the
     // whole file BEFORE touching anything, then replaces favourites,
@@ -1192,6 +1267,12 @@ class MainActivity : Activity() {
             coObj.put(g, a)
         }
         root.put("categoryOrder", coObj)
+        // The single channel-list order (v2.1.16), optional on
+        // import like categoryOrder: backups written before this
+        // field existed restore exactly as before.
+        val loArr = JSONArray()
+        for (n in listOrder) loArr.put(n)
+        root.put("listOrder", loArr)
         val last = prefs.getString("lastName", null)
         if (!last.isNullOrBlank()) root.put("lastChannel", last)
         return root.toString(2)
@@ -1507,6 +1588,17 @@ class MainActivity : Activity() {
             }
             newCatOrder = m
         }
+        // Optional listOrder (v2.1.16): when present it must be a
+        // string array; absent = the current channel-list order is
+        // left untouched (backups written before this field existed
+        // restore exactly as before).
+        var newListOrder: List<String>? = null
+        if (root.has("listOrder")) {
+            val loArr = root.optJSONArray("listOrder")
+            val lst = if (loArr != null) jsonStringList(loArr) else null
+            if (lst == null) { settingsStatus.text = damaged; return }
+            newListOrder = lst
+        }
         // Fully valid — apply. Names not in the current channel list
         // drop out silently.
         val validNames = channels.map { it.name }.toSet()
@@ -1524,6 +1616,11 @@ class MainActivity : Activity() {
                 catOrder[g] = names.filter { it in validNames }.distinct().toMutableList()
             }
             persistCatOrder()
+            invalidateOrderCache()
+        }
+        if (newListOrder != null) {
+            listOrder = newListOrder.filter { it in validNames }.distinct().toMutableList()
+            persistListOrder()
             invalidateOrderCache()
         }
         if (newLast != null) {
@@ -1866,43 +1963,22 @@ class MainActivity : Activity() {
         }
     }
 
-    // Category order editor entry (v2.1.13): Settings -> category
-    // picker -> the same grab-and-move editor, without delete
-    // (channels are never deleted — the list owns membership; this
-    // editor only arranges). Save persists that category's order
-    // and every consumer of the ordered pipeline follows at once.
-    private fun showCategoryOrderPicker() {
-        val groups = availableGroups()
-            .filter { it != "Favourites" && channelsInGroup(it).isNotEmpty() }
-        if (groups.isEmpty()) {
+    // Channel-list order editor entry (v2.1.16): the same
+    // grab-and-move editor, over the ONE channel list, without
+    // delete (channels are never deleted — the list owns
+    // membership; this editor only arranges). No category picker:
+    // there are no category sections anymore. Save persists
+    // listOrder_v1 and every consumer of the channel list follows
+    // at once.
+    private fun showChannelListOrderEditor() {
+        val names = effectiveChannels().map { it.name }
+        if (names.isEmpty()) {
             settingsStatus.text = "No channels to reorder yet."
             return
         }
-        var dlg: AlertDialog? = null
-        val nameAdapter = ArrayAdapter(this, android.R.layout.simple_list_item_1,
-            groups.toMutableList())
-        val pickList = ListView(this).apply {
-            adapter = nameAdapter
-            setOnItemClickListener { _, _, pos, _ ->
-                val g = nameAdapter.getItem(pos) ?: return@setOnItemClickListener
-                dlg?.dismiss()
-                showCategoryOrderEditor(g)
-            }
-        }
-        dlg = AlertDialog.Builder(this)
-            .setTitle("Reorder channels — choose a category")
-            .setView(pickList)
-            .setNegativeButton("Cancel", null)
-            .create()
-        dlg.show()
-    }
-
-    private fun showCategoryOrderEditor(group: String) {
-        val names = categoryChannels(group).map { it.name }
-        if (names.isEmpty()) return
-        showOrderEditor("Reorder $group", names, allowDelete = false) { saved ->
-            catOrder[group] = saved.toMutableList()
-            persistCatOrder()
+        showOrderEditor("Reorder channel list", names, allowDelete = false) { saved ->
+            listOrder = saved.toMutableList()
+            persistListOrder()
             invalidateOrderCache()
             settingsStatus.text = ""
             if (listVisible && !searchActive) refreshGroup(selectCurrent = false)
@@ -2407,15 +2483,19 @@ class MainActivity : Activity() {
 
     // ---------- List / groups ----------
 
+    // The list's sections (v2.1.16): exactly TWO — Favourites and
+    // the one plain channel list. Left/Right in the list (and the
+    // ◀ ▶ header buttons) move between just these two; the old
+    // per-type sections no longer exist as navigation.
     private fun availableGroups(): List<String> {
-        val present = channels.map { it.group }.toSet()
-        val groups = GROUP_ORDER.filter { g -> g == "Favourites" || present.contains(g) }
+        val groups = mutableListOf("Favourites")
+        if (channels.isNotEmpty()) groups.add(SECTION_CHANNELS)
         return groups
     }
 
     private fun channelsInGroup(group: String): List<Channel> =
         if (group == "Favourites") orderedFavouriteChannels()
-        else categoryChannels(group)
+        else effectiveChannels()
 
     private fun showList() {
         if (channels.isEmpty()) return
@@ -2429,15 +2509,9 @@ class MainActivity : Activity() {
         // the default applies only at the moment the list is (re)opened.
         // This supersedes the v2.1.3 "open at the playing channel's
         // category" default ONLY when Favourites is non-empty; with no
-        // favourites yet, that older behaviour is the fallback so a fresh
-        // install still opens on the playing channel's section.
-        val curGroup = channels.getOrNull(currentIndex)?.group
-        currentGroup = when {
-            favourites.isNotEmpty() -> "Favourites"
-            curGroup != null && availableGroups().contains(curGroup) -> curGroup
-            availableGroups().isNotEmpty() -> availableGroups().first()
-            else -> "Favourites"
-        }
+        // favourites yet, the fallback is the channel list — since
+        // v2.1.16 it is the only other section there is.
+        currentGroup = if (favourites.isNotEmpty()) "Favourites" else SECTION_CHANNELS
         refreshGroup(selectCurrent = true)
         panel.visibility = View.VISIBLE
         listView.requestFocus()
@@ -2455,7 +2529,7 @@ class MainActivity : Activity() {
         if (currentGroup == "Favourites" && groupChannels.isEmpty()) {
             groupTitle.text = "Favourites  (none yet — hold OK on a channel to add)"
         } else {
-            groupTitle.text = currentGroup
+            groupTitle.text = if (currentGroup == "Favourites") "Favourites" else "All Channels"
         }
         adapter.clear()
         adapter.addAll(groupChannels)
@@ -2606,8 +2680,8 @@ class MainActivity : Activity() {
 
     private fun refreshSearchResults(keepSelection: Boolean = false) {
         val q = searchQuery
-        // Search results follow the ordered pipeline (v2.1.13):
-        // category order, his order inside each category.
+        // Search results follow the channel list (v2.1.16): the
+        // one list, in his order — search spans all channels.
         val results = effectiveChannels().filter { it.name.contains(q, ignoreCase = true) }
         val prevPos = listView.selectedItemPosition
         groupChannels = results
@@ -2630,8 +2704,7 @@ class MainActivity : Activity() {
     // (cold process — TV was off, or the app was exited and is
     // reopened) always plays the same first channel: the FIRST
     // FAVOURITE (position 1 of the Favourites order) when favourites
-    // exist, otherwise channel #1 — the first channel of the first
-    // category in the ordered pipeline. Resume-last-channel is
+    // exist, otherwise channel #1 of the channel list. Resume-last-channel is
     // GONE (it was also a prime freeze suspect: a persisted-state
     // relaunch path; the "lastName" pref is still written by
     // playChannel and still carried in backups, but nothing reads
@@ -2647,18 +2720,21 @@ class MainActivity : Activity() {
     }
 
     private fun playChannel(index: Int, urlIdx: Int, keepStallLadder: Boolean = false,
-                            contextGroup: String? = null) {
+                            contextSection: String? = null) {
         val ch = channels.getOrNull(index) ?: return
         if (ch.urls.isEmpty()) { advanceAfterFailure(); return }
-        // Numbering context (v2.1.15): an explicit context from the
+        // Arrival section (v2.1.16): an explicit section from the
         // caller wins; a jump to a DIFFERENT channel without one
-        // (zap, digit shortcut, failover advance) takes the new
-        // channel's home category; a reload of the SAME channel
-        // (next-server failover, stall-ladder reload, player
-        // rebuild, network reload) keeps the context the channel
-        // was reached through. Computed before currentIndex moves.
-        if (contextGroup != null) playContextGroup = contextGroup
-        else if (index != currentIndex) playContextGroup = ch.group
+        // (digit shortcut, search pick) defaults to the channel-list
+        // section; a reload of the SAME channel (next-server
+        // failover, stall-ladder reload, player rebuild, network
+        // reload) keeps the section the channel was reached
+        // through. Only the fullscreen digit context and the zap
+        // starting slot read this — the OSD number always comes
+        // from the channel list (see the readout below). Computed
+        // before currentIndex moves.
+        if (contextSection != null) playContextSection = contextSection
+        else if (index != currentIndex) playContextSection = SECTION_CHANNELS
         // Stall ladder bookkeeping (v2.1.13): a different channel or
         // URL starts the ladder over; a watchdog recovery reload of
         // the SAME stream keeps the ladder where it was, so the
@@ -2707,39 +2783,56 @@ class MainActivity : Activity() {
             prepare()
             playWhenReady = true
         }
-        // OSD readout (v2.1.15): "<position> - <name> (<category>)"
-        // where the position is inside the context section the
-        // channel was reached through — Favourites position and a
-        // "(Favourites)" tag for a Favourites play, home-category
-        // position and tag otherwise. Per-category numbers repeat
-        // across categories, so the tag names the section the
-        // number belongs to and removes all ambiguity. The fallback
-        // covers a context the channel is not a member of (cannot
-        // happen through the callers above, but never show 0).
-        val ctxPos = channelsInGroup(playContextGroup).indexOf(ch)
-        val osdNum: Int
-        val osdGroup: String
-        if (ctxPos >= 0) {
-            osdNum = ctxPos + 1
-            osdGroup = playContextGroup
-        } else {
-            osdNum = categoryChannels(ch.group).indexOf(ch) + 1
-            osdGroup = ch.group
-        }
-        showOsd("$osdNum - ${ch.name} ($osdGroup)")
+        // OSD readout (v2.1.16) — ONE canonical rule (Pranto's):
+        // however the channel was reached (zap, CH, list pick from
+        // either section, digit, shortcut, colour-button jump,
+        // deterministic start, failover), the readout shows the
+        // channel's CHANNEL-LIST number, a ★ when it is a favourite
+        // (the star is what tells the viewer it also lives in
+        // Favourites — even when it was reached FROM Favourites,
+        // the number stays the channel-list number), and its
+        // permanent type tag: "6 - ★ Zee Bangla (Entertainment)".
+        // The tag never changes; only the number moves when the
+        // list is reordered. (effectiveChannels() contains every
+        // channel by construction, so the position always exists;
+        // the fallback is belt-and-braces against ever showing 0.)
+        val listPos = effectiveChannels().indexOf(ch)
+        val osdNum = if (listPos >= 0) listPos + 1 else channels.indexOf(ch) + 1
+        val osdStar = if (favourites.contains(ch.name)) "★ " else ""
+        val osdTag = if (ch.group.isNotBlank()) " (${ch.group})" else ""
+        showOsd("$osdNum - $osdStar${ch.name}$osdTag")
     }
 
     private fun zap(delta: Int) {
         if (channels.isEmpty()) return
-        // Zapping walks the ordered pipeline (v2.1.13): Up/Down and
-        // CH+/CH− visit channels in HIS order, wrapping at the ends.
-        val eff = effectiveChannels()
-        if (eff.isEmpty()) return
+        // Zapping sequence (v2.1.16): the Favourites section in
+        // favourites order, followed by the whole channel list
+        // 1..N, wrapping — the flattened walk of the two sections,
+        // exactly as the list presents them (the closest
+        // preservation of the old flattened category walk). A
+        // favourite therefore appears twice in a full cycle — its
+        // Favourites slot and its channel-list slot; which slot a
+        // step starts from is the section the playing channel was
+        // reached through (the same context the digit jumps use),
+        // and the slot landed on becomes the new arrival section.
+        val favs = orderedFavouriteChannels()
+        val list = effectiveChannels()
+        if (list.isEmpty()) return
+        val seq = favs + list
         val cur = channels.getOrNull(currentIndex) ?: return
-        val pos = eff.indexOf(cur)
-        val from = if (pos >= 0) pos else 0
-        val next = eff[(from + delta + eff.size) % eff.size]
-        playChannel(channels.indexOf(next), 0)
+        var from = -1
+        if (playContextSection == "Favourites") {
+            val fp = favs.indexOf(cur)
+            if (fp >= 0) from = fp
+        }
+        if (from < 0) {
+            val lp = list.indexOf(cur)
+            from = if (lp >= 0) favs.size + lp else 0
+        }
+        val to = (from + delta + seq.size) % seq.size
+        val next = seq[to]
+        playChannel(channels.indexOf(next), 0,
+            contextSection = if (to < favs.size) "Favourites" else SECTION_CHANNELS)
     }
 
     // Pause like YouTube live: pause freezes the picture; resume jumps to
@@ -3124,18 +3217,18 @@ class MainActivity : Activity() {
 
     private val commitDigits = Runnable { commitDigitBuffer() }
 
-    // The category a plain digit number resolves in (v2.1.15):
+    // The section a plain digit number resolves in (v2.1.16):
     // the section on screen while the list is open, otherwise the
-    // context the playing channel was reached through. During
+    // section the playing channel was reached through. During
     // search the digits belong to the search field, so the playing
-    // channel's context is the fallback there too.
-    private fun digitContextGroup(): String =
-        if (listVisible && !searchActive) currentGroup else playContextGroup
+    // channel's section is the fallback there too.
+    private fun digitContextSection(): String =
+        if (listVisible && !searchActive) currentGroup else playContextSection
 
     // One commit path for every digit sequence, in priority order:
     //  (1) the settings code 7612 -> open Settings (never a channel jump)
     //  (2) a saved shortcut number -> its assigned channel
-    //  (3) a valid position inside the current category -> that channel
+    //  (3) a valid position inside the current section -> that channel
     //  (4) anything else -> ignored, nothing happens
     private fun commitDigitBuffer() {
         val seq = digitBuffer
@@ -3153,17 +3246,19 @@ class MainActivity : Activity() {
             // through to the plain position jump below
         }
         val n = seq.toIntOrNull()
-        // A plain number is a position WITHIN THE CURRENT CATEGORY
-        // (v2.1.15) — every category numbers from 1 in HIS order,
-        // the same numbers the list rows and the OSD show. Before,
-        // it was a position in the whole flattened list, so the
-        // number on a channel and the number he typed drifted
-        // apart across category boundaries. The jump carries its
-        // context, so the OSD shows the very number he typed.
-        val ctxGroup = digitContextGroup()
-        val ctxChannels = channelsInGroup(ctxGroup)
+        // A plain number is a position WITHIN THE CURRENT SECTION
+        // (v2.1.16) — a Favourites position while in Favourites,
+        // a channel-list position otherwise; out of range for that
+        // section is ignored, exactly as before. The jump carries
+        // its section, so a following digit press stays in it.
+        // Deliberate consequence of the one-canonical-readout
+        // rule: typing a Favourites position lands on that
+        // favourite, but the OSD still reports its channel-list
+        // number + ★, not the number typed.
+        val ctxSection = digitContextSection()
+        val ctxChannels = channelsInGroup(ctxSection)
         if (n != null && n in 1..ctxChannels.size) {
-            playChannel(channels.indexOf(ctxChannels[n - 1]), 0, contextGroup = ctxGroup)
+            playChannel(channels.indexOf(ctxChannels[n - 1]), 0, contextSection = ctxSection)
         }
     }
 
