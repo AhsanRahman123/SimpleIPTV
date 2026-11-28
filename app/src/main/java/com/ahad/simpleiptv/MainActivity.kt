@@ -9,6 +9,7 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.net.ConnectivityManager
 import android.net.Network
@@ -27,9 +28,12 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.animation.OvershootInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
+import android.widget.AdapterView
 import android.widget.ArrayAdapter
+import android.widget.BaseAdapter
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -981,89 +985,272 @@ class MainActivity : Activity() {
         showOsd("Shortcuts saved")
     }
 
-    // Favourites order editor (v2.1.10): a dialog over Settings, in the
-    // channel picker's dialog style. It works on a COPY of the current
-    // display order (which seeds from the saved order, or from the old
-    // main-list order when none is saved yet); only this dialog's Save
-    // writes favOrder/prefs — Cancel or Back discards the copy.
-    // Controls: D-pad Up/Down MOVES the selected row (the row carries
-    // the selection with it, so repeated presses keep moving the same
-    // channel); tapping a row selects it, and the ▲ / ▼ buttons move
-    // the selected row for touch/mouse use. Numbers renumber live.
+    // Favourites order editor (v2.1.10; grab-and-move rework
+    // v2.1.11): a dialog over Settings, in the channel picker's dialog
+    // style. It works on a COPY of the current display order (which
+    // seeds from the saved order, or from the old main-list order when
+    // none is saved yet); only this dialog's Save writes
+    // favOrder/prefs — Cancel or Back discards the copy.
+    // Interaction is the standard grab-and-move pattern: HOLD OK
+    // (~500 ms) on a row picks the channel up — the row lifts with a
+    // bouncy scale animation and stays accent-highlighted while held.
+    // While held, D-pad Up/Down slides it through the list (holding
+    // the key keeps moving it); a short OK press drops it. Back while
+    // held cancels the move — the channel returns to the position it
+    // was grabbed from — and does NOT close the editor; Back with
+    // nothing held keeps the old discard behaviour. On touch, a
+    // long-press picks the row up and dragging the finger moves it;
+    // lifting the finger drops it. Plain Up/Down on an ungrabbed row
+    // just moves the selection, as in any list. Numbers renumber live.
     private fun showFavOrderEditor() {
         val working = orderedFavouriteChannels().map { it.name }.toMutableList()
         if (working.isEmpty()) {
             settingsStatus.text = "No favourites yet — hold OK on a channel to add one."
             return
         }
-        val orderAdapter = ArrayAdapter(this,
-            android.R.layout.simple_list_item_activated_1, mutableListOf<String>())
-        fun refreshOrderRows(selectPos: Int) {
-            orderAdapter.clear()
-            orderAdapter.addAll(working.mapIndexed { i, n -> "${i + 1}.   $n" })
-            orderAdapter.notifyDataSetChanged()
-            if (selectPos in working.indices) {
-                orderListRef?.setItemChecked(selectPos, true)
-                orderListRef?.setSelection(selectPos)
+        val accent = Color.parseColor("#42A5F5")
+        // Grab state: grabbedPos < 0 = nothing held. grabbedFrom is
+        // where the held channel started, for Back-cancels-the-move.
+        var grabbedPos = -1
+        var grabbedFrom = -1
+        // Set when a long-press fired, so the click that follows the
+        // release is ignored (a grab/drop press is not a selection).
+        var suppressClick = false
+        val grabHandler = Handler(Looper.getMainLooper())
+        var pendingGrab: Runnable? = null
+
+        val orderList = ListView(this)
+        orderListRef = orderList
+
+        // Row styling: stock activated rows, except the grabbed row,
+        // which renders lifted — accent background, white bold text,
+        // scaled to 1.05. The adapter re-applies this on every bind,
+        // so the look survives scrolling/recycling while held.
+        var plainTextColor: Int? = null
+        var plainBgState: Drawable.ConstantState? = null
+        val orderAdapter = object : BaseAdapter() {
+            override fun getCount(): Int = working.size
+            override fun getItem(pos: Int): Any = working[pos]
+            override fun getItemId(pos: Int): Long = pos.toLong()
+            override fun getView(pos: Int, convertView: View?, parent: ViewGroup): View {
+                val tv = (convertView as? TextView) ?: (layoutInflater.inflate(
+                    android.R.layout.simple_list_item_activated_1, parent, false) as TextView)
+                tv.animate().cancel() // a recycled row must not inherit an animation
+                if (plainTextColor == null) {
+                    plainTextColor = tv.currentTextColor
+                    plainBgState = tv.background?.constantState
+                }
+                tv.text = "${pos + 1}.   ${working[pos]}"
+                if (pos == grabbedPos) {
+                    tv.setBackgroundColor(accent)
+                    tv.setTextColor(Color.WHITE)
+                    tv.typeface = Typeface.DEFAULT_BOLD
+                    tv.scaleX = 1.05f
+                    tv.scaleY = 1.05f
+                } else {
+                    if (tv.background is ColorDrawable) {
+                        tv.background = plainBgState?.newDrawable()
+                    }
+                    tv.setTextColor(plainTextColor ?: Color.BLACK)
+                    tv.typeface = Typeface.DEFAULT
+                    tv.scaleX = 1f
+                    tv.scaleY = 1f
+                }
+                return tv
             }
         }
-        fun moveSelected(delta: Int) {
-            val list = orderListRef ?: return
-            val pos = list.checkedItemPosition
-            if (pos < 0) return
-            val next = pos + delta
-            if (next < 0 || next >= working.size) return
-            val tmp = working[pos]; working[pos] = working[next]; working[next] = tmp
-            refreshOrderRows(next)
+
+        fun refreshOrderRows(selectPos: Int) {
+            orderAdapter.notifyDataSetChanged()
+            if (selectPos in working.indices) {
+                orderList.setItemChecked(selectPos, true)
+                orderList.setSelection(selectPos)
+            }
         }
-        val orderList = ListView(this).apply {
+
+        // Animate the visible row view at [pos] between two scales;
+        // the adapter's bind state holds the end scale, so a rebind
+        // mid-animation cannot leave a row stuck at a wrong scale.
+        fun animateRow(pos: Int, from: Float, to: Float, bounce: Boolean) {
+            orderList.post {
+                val child = orderList.getChildAt(pos - orderList.firstVisiblePosition)
+                    ?: return@post
+                child.animate().cancel()
+                child.scaleX = from
+                child.scaleY = from
+                child.animate().scaleX(to).scaleY(to)
+                    .setDuration(if (bounce) 320 else 200)
+                    .setInterpolator(OvershootInterpolator(if (bounce) 2.2f else 1.4f))
+                    .start()
+            }
+        }
+
+        fun grabRow(pos: Int) {
+            if (pos !in working.indices || grabbedPos >= 0) return
+            grabbedPos = pos
+            grabbedFrom = pos
+            refreshOrderRows(pos)
+            animateRow(pos, 0.92f, 1.05f, bounce = true)
+        }
+
+        fun dropRow() {
+            if (grabbedPos < 0) return
+            val pos = grabbedPos
+            grabbedPos = -1
+            grabbedFrom = -1
+            refreshOrderRows(pos)
+            animateRow(pos, 1.05f, 1f, bounce = false)
+        }
+
+        fun cancelMove() {
+            if (grabbedPos < 0) return
+            val item = working.removeAt(grabbedPos)
+            working.add(grabbedFrom, item)
+            val pos = grabbedFrom
+            grabbedPos = -1
+            grabbedFrom = -1
+            refreshOrderRows(pos)
+        }
+
+        // Slide the grabbed row one position; the top and bottom are
+        // hard stops (no wrap). Returns true when a move happened.
+        fun slideGrabbed(delta: Int): Boolean {
+            val next = grabbedPos + delta
+            if (grabbedPos < 0 || next !in working.indices) return false
+            val tmp = working[grabbedPos]
+            working[grabbedPos] = working[next]
+            working[next] = tmp
+            grabbedPos = next
+            refreshOrderRows(next)
+            return true
+        }
+
+        // One key handler shared by the list's key listener and the
+        // dialog's key listener (the dialog is a separate window).
+        // It consumes exactly the events it acts on, so no event is
+        // ever processed twice.
+        fun handleEditorKey(keyCode: Int, event: KeyEvent): Boolean {
+            when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    if (grabbedPos < 0) return false // plain selection move
+                    if (event.action == KeyEvent.ACTION_DOWN) {
+                        slideGrabbed(if (keyCode == KeyEvent.KEYCODE_DPAD_UP) -1 else 1)
+                    }
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
+                KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                    when (event.action) {
+                        KeyEvent.ACTION_DOWN -> {
+                            // Held-key repeats: the grab timer (or the
+                            // drop already done) owns this press.
+                            if (event.repeatCount > 0) return true
+                            if (grabbedPos >= 0) {
+                                suppressClick = true
+                                dropRow()
+                            } else {
+                                val pos = orderList.selectedItemPosition
+                                if (pos in working.indices) {
+                                    val r = Runnable {
+                                        pendingGrab = null
+                                        suppressClick = true
+                                        grabRow(pos)
+                                    }
+                                    pendingGrab = r
+                                    grabHandler.postDelayed(r, 500)
+                                }
+                            }
+                            return true
+                        }
+                        KeyEvent.ACTION_UP -> {
+                            pendingGrab?.let {
+                                grabHandler.removeCallbacks(it)
+                                pendingGrab = null
+                            }
+                            return true
+                        }
+                        else -> return false
+                    }
+                }
+                KeyEvent.KEYCODE_BACK -> {
+                    if (grabbedPos >= 0 && event.action == KeyEvent.ACTION_DOWN) {
+                        cancelMove()
+                        return true
+                    }
+                    // Swallow the UP of a Back press that cancelled a
+                    // move; with nothing held, Back keeps its normal
+                    // discard-the-copy behaviour.
+                    return grabbedPos >= 0
+                }
+                else -> return false
+            }
+        }
+
+        var touchDragging = false
+        orderList.apply {
             adapter = orderAdapter
             choiceMode = ListView.CHOICE_MODE_SINGLE
-            setOnItemClickListener { _, _, pos, _ -> setItemChecked(pos, true) }
-            // View-level key listener runs BEFORE the list's own key
-            // handling, so D-pad Up/Down moves the selected row (per
-            // the editor's design) instead of just moving selection.
-            setOnKeyListener { _, keyCode, event ->
-                if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
-                when (keyCode) {
-                    KeyEvent.KEYCODE_DPAD_UP -> { moveSelected(-1); true }
-                    KeyEvent.KEYCODE_DPAD_DOWN -> { moveSelected(1); true }
+            setOnItemClickListener { _, _, pos, _ ->
+                if (suppressClick) {
+                    suppressClick = false
+                } else {
+                    setItemChecked(pos, true)
+                }
+            }
+            setOnItemLongClickListener { _, _, pos, _ ->
+                suppressClick = true
+                touchDragging = true
+                grabRow(pos)
+                true
+            }
+            // Touch drag: once a row is grabbed by long-press, moving
+            // the finger slides it through the list; lifting the
+            // finger drops it where it is.
+            setOnTouchListener { _, ev ->
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_MOVE -> {
+                        if (!touchDragging || grabbedPos < 0) {
+                            return@setOnTouchListener false
+                        }
+                        val target = pointToPosition(ev.x.toInt(), ev.y.toInt())
+                        if (target != AdapterView.INVALID_POSITION) {
+                            while (grabbedPos < target && slideGrabbed(1)) { }
+                            while (grabbedPos > target && slideGrabbed(-1)) { }
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        if (!touchDragging) return@setOnTouchListener false
+                        touchDragging = false
+                        dropRow()
+                        true
+                    }
                     else -> false
                 }
             }
+            setOnKeyListener { _, keyCode, event -> handleEditorKey(keyCode, event) }
         }
-        orderListRef = orderList
-        val upBtn = Button(this).apply {
-            text = "▲  Move up"
-            setOnClickListener { moveSelected(-1) }
+        val hint = TextView(this).apply {
+            text = "Hold OK to pick up • ↑ ↓ to move • OK to drop"
+            setTextColor(Color.parseColor("#999999"))
+            textSize = 14f
+            setPadding(0, 0, 0, dp(8))
         }
-        val downBtn = Button(this).apply {
-            text = "▼  Move down"
-            setOnClickListener { moveSelected(1) }
-        }
-        val moveRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            addView(upBtn, LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
-            addView(downBtn, LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        }
-        // List height from the real screen height (same fit approach as
-        // the number pad / channel picker), so the dialog never
+        // List height from the real screen height (same fit approach
+        // as the number pad / channel picker), so the dialog never
         // overflows the screen.
         val listH = (resources.displayMetrics.heightPixels - dp(340))
             .coerceIn(dp(160), dp(380))
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(8), dp(16), dp(8))
+            addView(hint, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             addView(orderList, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, listH))
-            addView(moveRow, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) })
         }
         val dlg = AlertDialog.Builder(this)
-            .setTitle("Favourites order — Up/Down moves a channel")
+            .setTitle("Reorder favourites")
             .setView(box)
             .setPositiveButton("Save") { _, _ ->
                 favOrder = working.toMutableList()
@@ -1074,22 +1261,25 @@ class MainActivity : Activity() {
             .setNegativeButton("Cancel") { _, _ -> orderListRef = null }
             .create()
         dlg.setOnCancelListener { orderListRef = null }
+        dlg.setOnDismissListener {
+            pendingGrab?.let { grabHandler.removeCallbacks(it) }
+            pendingGrab = null
+        }
         // The dialog is a separate window (the activity's
-        // dispatchKeyEvent never sees its keys): D-pad Up/Down moves
-        // the selected row instead of moving the selection; volume keys
-        // are never consumed (v2.1.9 rule); digit keys are swallowed by
-        // the dialog window and never reach the jump buffer, exactly as
-        // with the channel picker. Back cancels (discards the copy).
+        // dispatchKeyEvent never sees its keys): keys funnel into the
+        // same handler as the list's own key listener, but only while
+        // the list has focus — when focus sits on the Save/Cancel
+        // buttons, keys keep their normal button behaviour. Volume
+        // keys are never consumed (v2.1.9 rule); digit keys are
+        // swallowed by the dialog window and never reach the jump
+        // buffer, exactly as with the channel picker.
         dlg.setOnKeyListener { _, keyCode, event ->
             when {
                 (keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
                     keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
                     keyCode == KeyEvent.KEYCODE_VOLUME_MUTE) -> false
-                event.action == KeyEvent.ACTION_DOWN &&
-                    keyCode == KeyEvent.KEYCODE_DPAD_UP -> { moveSelected(-1); true }
-                event.action == KeyEvent.ACTION_DOWN &&
-                    keyCode == KeyEvent.KEYCODE_DPAD_DOWN -> { moveSelected(1); true }
-                else -> false
+                !orderList.isFocused -> false
+                else -> handleEditorKey(keyCode, event)
             }
         }
         dlg.show()
