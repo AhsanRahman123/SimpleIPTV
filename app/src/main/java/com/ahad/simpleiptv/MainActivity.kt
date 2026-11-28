@@ -1,8 +1,10 @@
 package com.ahad.simpleiptv
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.UiModeManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -13,9 +15,13 @@ import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.text.Editable
 import android.text.InputFilter
 import android.text.InputType
@@ -55,6 +61,8 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlin.concurrent.thread
+import org.json.JSONArray
+import org.json.JSONObject
 
 class MainActivity : Activity() {
 
@@ -70,6 +78,16 @@ class MainActivity : Activity() {
         const val SETTINGS_CODE = "7612"
         // Digit-entry window: a jump commits 2 s after the LAST digit.
         const val DIGIT_WINDOW_MS = 2000L
+        // Backup & Restore (v2.1.12): one small JSON file in the public
+        // Downloads folder carries everything that makes a device
+        // "his" — favourites, their custom order, digit shortcuts and
+        // the last-watched channel — so a new device can be set up from
+        // it in seconds. The format tag lets a future format change be
+        // recognised instead of misread.
+        const val BACKUP_FILE_NAME = "PrantoTV-Backup.json"
+        const val BACKUP_APP_TAG = "PrantoTV"
+        const val BACKUP_FORMAT = 1
+        const val REQ_STORAGE_BACKUP = 4212
         // Search triggers (v2.1.7): the family of remote keys that all
         // mean "search" on one TV remote or another — the dedicated
         // Search key, Menu and its CEC/TV contents-menu forms, Guide,
@@ -145,6 +163,10 @@ class MainActivity : Activity() {
     private lateinit var settingsRowsBox: LinearLayout
     private lateinit var settingsStatus: TextView
     private var settingsVisible = false
+    // Backup & Restore (v2.1.12): on API 23-28 the Downloads write/read
+    // needs a runtime permission; the tapped action waits here while
+    // the system permission prompt is answered.
+    private var pendingStorageAction: (() -> Unit)? = null
 
     private data class ShortcutRow(var number: String, var channelName: String?)
     private var editRows = mutableListOf<ShortcutRow>()
@@ -685,6 +707,22 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(10) })
 
+        // Backup & Restore (v2.1.12): export/import the whole personal
+        // setup (favourites + their order + shortcuts + last channel)
+        // as one small JSON file in Downloads. Settings-only actions —
+        // nothing outside this panel changes, and there is no
+        // auto-import anywhere.
+        val backupBtn = settingsBtn("💾  Backup settings")
+        backupBtn.setOnClickListener { exportBackup() }
+        settingsPanel.addView(backupBtn, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(10) })
+        val restoreBtn = settingsBtn("📥  Restore settings")
+        restoreBtn.setOnClickListener { importBackup() }
+        settingsPanel.addView(restoreBtn, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(10) })
+
         root.addView(settingsPanel, FrameLayout.LayoutParams(
             dp(660), ViewGroup.LayoutParams.MATCH_PARENT))
     }
@@ -717,6 +755,268 @@ class MainActivity : Activity() {
 
     private fun persistFavOrder() {
         prefs.edit().putString("favOrder_v1", favOrder.joinToString("\n")).apply()
+    }
+
+    // ---------- Backup & Restore (v2.1.12) ----------
+    // One small human-readable JSON file, PrantoTV-Backup.json, in the
+    // public Downloads folder:
+    //   { "app": "PrantoTV", "format": 1,
+    //     "favourites":    [channel names, in display order],
+    //     "favouriteOrder":[channel names, the favOrder_v1 list],
+    //     "shortcuts":     {"5": "Zee Bangla", ...},
+    //     "lastChannel":   "Zee Bangla"        (omitted if none) }
+    // Export reads the live in-memory state; import validates the
+    // whole file BEFORE touching anything, then replaces favourites,
+    // order and shortcuts in one go — a damaged file changes nothing.
+
+    private fun buildBackupJson(): String {
+        val root = JSONObject()
+        root.put("app", BACKUP_APP_TAG)
+        root.put("format", BACKUP_FORMAT)
+        // Favourites in the order the Favourites section shows them;
+        // any favourite whose channel is (temporarily) missing from
+        // the list is appended after, so the backup stays complete.
+        val orderedNames = orderedFavouriteChannels().map { it.name }
+        val favArr = JSONArray()
+        for (n in orderedNames) favArr.put(n)
+        for (n in favourites.filter { it !in orderedNames }.sorted()) favArr.put(n)
+        root.put("favourites", favArr)
+        val ordArr = JSONArray()
+        for (n in favOrder) ordArr.put(n)
+        root.put("favouriteOrder", ordArr)
+        val scObj = JSONObject()
+        for ((num, name) in shortcuts) scObj.put(num, name)
+        root.put("shortcuts", scObj)
+        val last = prefs.getString("lastName", null)
+        if (!last.isNullOrBlank()) root.put("lastChannel", last)
+        return root.toString(2)
+    }
+
+    // Runs `action` with legacy storage access settled: API 29+ needs
+    // no permission (MediaStore / app-specific dir); API 21-22 granted
+    // the manifest permissions at install; API 23-28 may need the
+    // runtime prompt, in which case the action waits in
+    // pendingStorageAction until onRequestPermissionsResult.
+    private fun withStorageAccess(write: Boolean, action: () -> Unit) {
+        if (Build.VERSION.SDK_INT >= 29) { action(); return }
+        val needed = if (write) Manifest.permission.WRITE_EXTERNAL_STORAGE
+                     else Manifest.permission.READ_EXTERNAL_STORAGE
+        if (Build.VERSION.SDK_INT < 23) {
+            // Install-time permission era: granted via the manifest.
+            if (checkPermission(needed, android.os.Process.myPid(), android.os.Process.myUid())
+                == PackageManager.PERMISSION_GRANTED) action()
+            else settingsStatus.text = "Storage is not available on this device."
+            return
+        }
+        if (checkSelfPermission(needed) == PackageManager.PERMISSION_GRANTED) { action(); return }
+        // Ask for the whole storage group at once (the two permissions
+        // are one group on API 23-28), so the other direction does not
+        // prompt again later.
+        pendingStorageAction = action
+        requestPermissions(arrayOf(
+            Manifest.permission.READ_EXTERNAL_STORAGE,
+            Manifest.permission.WRITE_EXTERNAL_STORAGE), REQ_STORAGE_BACKUP)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>,
+                                            grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQ_STORAGE_BACKUP) return
+        val action = pendingStorageAction
+        pendingStorageAction = null
+        val granted = grantResults.any { it == PackageManager.PERMISSION_GRANTED }
+        if (granted && action != null) action()
+        else if (action != null) settingsStatus.text =
+            "Storage permission was not allowed — Backup & Restore needs it on this Android version."
+    }
+
+    private fun exportBackup() {
+        settingsStatus.text = ""
+        withStorageAccess(write = true) {
+            val json = buildBackupJson()
+            thread {
+                val result = writeBackupToDownloads(json)
+                    ?: writeBackupToAppFolder(json)
+                    ?: "Backup failed — no storage was available on this device."
+                handler.post { settingsStatus.text = result }
+            }
+        }
+    }
+
+    // API 29+: MediaStore Downloads (an existing backup is overwritten
+    // in place, never duplicated). API 21-28: the legacy public
+    // Downloads file. Returns the success message, or null on failure.
+    private fun writeBackupToDownloads(json: String): String? {
+        return try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+                var target: Uri? = null
+                contentResolver.query(collection, arrayOf(MediaStore.Downloads._ID),
+                    "${MediaStore.Downloads.DISPLAY_NAME} = ?", arrayOf(BACKUP_FILE_NAME),
+                    "${MediaStore.Downloads.DATE_MODIFIED} DESC")?.use { c ->
+                    if (c.moveToFirst()) target = Uri.withAppendedPath(collection, c.getString(0))
+                }
+                val uri = target ?: contentResolver.insert(collection, ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, BACKUP_FILE_NAME)
+                    put(MediaStore.Downloads.MIME_TYPE, "application/json")
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                }) ?: return null
+                contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                    out.write(json.toByteArray(Charsets.UTF_8))
+                } ?: return null
+            } else {
+                val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                if (!dir.exists()) dir.mkdirs()
+                File(dir, BACKUP_FILE_NAME).writeText(json, Charsets.UTF_8)
+            }
+            "Backup saved to Downloads ($BACKUP_FILE_NAME)"
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    // Fallback when Downloads is unreachable: the app-specific
+    // external folder (needs no permission on any API level). The
+    // message names the folder so the file can still be found.
+    private fun writeBackupToAppFolder(json: String): String? {
+        return try {
+            val dir = getExternalFilesDir(null) ?: filesDir
+            File(dir, BACKUP_FILE_NAME).writeText(json, Charsets.UTF_8)
+            "Downloads was not available — backup saved to the app folder: ${dir.absolutePath}"
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun importBackup() {
+        settingsStatus.text = ""
+        withStorageAccess(write = false) {
+            thread {
+                val text = readBackupText()
+                handler.post {
+                    if (text == null) settingsStatus.text = "No backup file found in Downloads"
+                    else applyBackup(text)
+                }
+            }
+        }
+    }
+
+    // Looks for the backup in Downloads (MediaStore on API 29+, the
+    // legacy file below that), then in the app-specific folder — the
+    // export fallback location — as a last resort.
+    private fun readBackupText(): String? {
+        if (Build.VERSION.SDK_INT >= 29) {
+            try {
+                val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+                contentResolver.query(collection, arrayOf(MediaStore.Downloads._ID),
+                    "${MediaStore.Downloads.DISPLAY_NAME} = ?", arrayOf(BACKUP_FILE_NAME),
+                    "${MediaStore.Downloads.DATE_MODIFIED} DESC")?.use { c ->
+                    if (c.moveToFirst()) {
+                        val uri = Uri.withAppendedPath(collection, c.getString(0))
+                        contentResolver.openInputStream(uri)?.use { input ->
+                            return input.readBytes().toString(Charsets.UTF_8)
+                        }
+                    }
+                }
+            } catch (e: Exception) { /* fall through to the app folder */ }
+        } else {
+            try {
+                val f = File(Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_DOWNLOADS), BACKUP_FILE_NAME)
+                if (f.isFile) return f.readText(Charsets.UTF_8)
+            } catch (e: Exception) { /* fall through to the app folder */ }
+        }
+        return try {
+            val dir = getExternalFilesDir(null) ?: filesDir
+            val f = File(dir, BACKUP_FILE_NAME)
+            if (f.isFile) f.readText(Charsets.UTF_8) else null
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    // A string list out of a JSON array, or null if any element is not
+    // a string (i.e. the file was not written by this app / is damaged).
+    private fun jsonStringList(arr: JSONArray): List<String>? {
+        val out = ArrayList<String>(arr.length())
+        for (i in 0 until arr.length()) {
+            val v = arr.opt(i)
+            if (v !is String) return null
+            out.add(v)
+        }
+        return out
+    }
+
+    // Validates the ENTIRE backup before changing anything; only a
+    // fully valid file is applied, atomically replacing favourites,
+    // favourite order and shortcuts. Entries naming channels that are
+    // not in the current list drop out silently (the same rule the
+    // favourites order already uses). Runs on the main thread.
+    private fun applyBackup(text: String) {
+        val damaged = "Backup file is damaged — nothing was changed"
+        val root = try { JSONObject(text) } catch (e: Exception) {
+            settingsStatus.text = damaged; return
+        }
+        if (root.optString("app", "") != BACKUP_APP_TAG ||
+            root.optInt("format", -1) != BACKUP_FORMAT) {
+            settingsStatus.text = damaged; return
+        }
+        val favArr = root.optJSONArray("favourites")
+        val ordArr = root.optJSONArray("favouriteOrder")
+        val scObj = root.optJSONObject("shortcuts")
+        if (favArr == null || ordArr == null || scObj == null) {
+            settingsStatus.text = damaged; return
+        }
+        val newFavs = jsonStringList(favArr)
+        val newOrder = jsonStringList(ordArr)
+        if (newFavs == null || newOrder == null) {
+            settingsStatus.text = damaged; return
+        }
+        val newShortcuts = LinkedHashMap<String, String>()
+        val keys = scObj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val v = scObj.opt(k)
+            if (v !is String || k.isBlank() || !k.all { it.isDigit() } || v.isBlank()) {
+                settingsStatus.text = damaged; return
+            }
+            newShortcuts[k] = v
+        }
+        var newLast: String? = null
+        if (root.has("lastChannel")) {
+            val v = root.opt("lastChannel")
+            if (v !is String) { settingsStatus.text = damaged; return }
+            newLast = v
+        }
+        // Fully valid — apply. Names not in the current channel list
+        // drop out silently.
+        val validNames = channels.map { it.name }.toSet()
+        favourites.clear()
+        favourites.addAll(newFavs.filter { it in validNames })
+        prefs.edit().putStringSet("favs", HashSet(favourites)).apply()
+        favOrder = newOrder.filter { it in validNames }.distinct().toMutableList()
+        persistFavOrder()
+        shortcuts.clear()
+        for ((num, name) in newShortcuts) if (name in validNames) shortcuts[num] = name
+        persistShortcuts()
+        if (newLast != null) {
+            // Next start resumes there only if the channel still
+            // exists; otherwise clear the saved position so the usual
+            // first-run default applies.
+            if (newLast in validNames) prefs.edit().putString("lastName", newLast).apply()
+            else prefs.edit().remove("lastName").apply()
+        }
+        // The Settings screen itself shows a copy of the shortcuts —
+        // rebuild it so the restored rows are what is on screen. The
+        // favourites/order/shortcut lookups elsewhere all read the
+        // live in-memory state, so the restore is effective at once.
+        editRows = shortcuts.entries
+            .sortedWith(compareBy { it.key.toIntOrNull() ?: Int.MAX_VALUE })
+            .map { ShortcutRow(it.key, it.value) }
+            .toMutableList()
+        if (editRows.isEmpty()) editRows.add(ShortcutRow("", null))
+        rebuildSettingsRows()
+        settingsStatus.text = "Settings restored"
     }
 
     // The favourites in the order the Favourites section shows them:
