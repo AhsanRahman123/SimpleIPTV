@@ -78,6 +78,15 @@ class MainActivity : Activity() {
         const val SETTINGS_CODE = "7612"
         // Digit-entry window: a jump commits 2 s after the LAST digit.
         const val DIGIT_WINDOW_MS = 2000L
+        // Stall watchdog (v2.1.13): how often the player's position is
+        // sampled, and how long each kind of non-progress may last
+        // before the recovery ladder steps in. See startStallWatchdog().
+        const val STALL_SAMPLE_MS = 2000L
+        const val STALL_READY_MS = 8000L
+        const val STALL_BUFFERING_MS = 20000L
+        const val STALL_LOAD_GRACE_MS = 15000L
+        const val STALL_RECOVERY_WINDOW_MS = 10000L
+        const val STALL_PROGRESS_RESET_MS = 15000L
         // Backup & Restore (v2.1.12): one small JSON file in the public
         // Downloads folder carries everything that makes a device
         // "his" — favourites, their custom order, digit shortcuts and
@@ -147,9 +156,18 @@ class MainActivity : Activity() {
     private var activityStarted = false
     private var loadStartedAt = 0L
     private var firstFrameDone = false
-    private var lastPosition = -1L
-    private var lastPositionAt = 0L
-    private var stallReloads = 0
+    // Stall watchdog state (v2.1.13): the last position the player was
+    // seen at and when it last ADVANCED; how long the player has been
+    // sitting in BUFFERING/IDLE; the post-load grace deadline; and the
+    // recovery ladder (which step is next, and when the last step
+    // fired). All in-memory only — nothing is shown to the viewer.
+    private var stallLastPos = -1L
+    private var stallLastPosAt = 0L
+    private var stallBufferingSince = 0L
+    private var stallProgressSince = 0L
+    private var stallGraceUntil = 0L
+    private var stallLadderStep = 0
+    private var stallRecoveryAt = 0L
 
     private var digitBuffer = ""
     private var networkDown = false
@@ -196,53 +214,62 @@ class MainActivity : Activity() {
         channels = loadBestLocalList()
         buildUi()
 
-        player = ExoPlayer.Builder(this, buildRenderersFactory()).build().also { p ->
-            playerView.player = p
-            p.addListener(object : Player.Listener {
-                override fun onPlayerError(error: PlaybackException) {
-                    onStreamFailed()
-                }
-                override fun onRenderedFirstFrame() {
-                    firstFrameDone = true
-                    stallReloads = 0
-                    hideMessage()
-                    spinner.visibility = View.GONE
-                }
-                override fun onPlaybackStateChanged(state: Int) {
-                    if (state == Player.STATE_READY) {
-                        firstFrameDone = true
-                        spinner.visibility = View.GONE
-                    } else if (state == Player.STATE_BUFFERING && !userPaused) {
-                        // rebuffering stall: show the wheel instead of a frozen/blank picture
-                        spinner.visibility = View.VISIBLE
-                    }
-                }
-                override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-                    // v2.1.10: the instant anything that is NOT the
-                    // viewer clears playWhenReady, undo it (posted, so
-                    // the change settles first). This is the airtight
-                    // form of the v2.1.9 defence: v2.1.9 only recovered
-                    // on window-focus return or a 5 s watchdog tick,
-                    // and only in READY/BUFFERING — a pause landing in
-                    // any other state, or one whose focus-return event
-                    // never comes (IME/system-overlay churn on TV
-                    // firmware), could still stick. The helper's guards
-                    // keep it silent for a deliberate pause (userPaused
-                    // is set first), for onStop (activityStarted is
-                    // cleared first) and when no stream is loaded.
-                    if (!playWhenReady) {
-                        handler.post { resumeIfExternallyPaused() }
-                    }
-                }
-            })
-        }
+        player = createPlayer()
+        playerView.player = player
 
         registerNetworkWatch()
         startWatchdog()
+        startStallWatchdog()
 
         val startIdx = findStartChannel()
         playChannel(startIdx, 0)
         fetchRemoteList()
+    }
+
+    // The one player listener, kept as a field (not an anonymous
+    // object inside onCreate) so the stall watchdog's player-rebuild
+    // step (v2.1.13) can attach the very same listener to the fresh
+    // player instance it creates.
+    private val playerListener = object : Player.Listener {
+        override fun onPlayerError(error: PlaybackException) {
+            onStreamFailed()
+        }
+        override fun onRenderedFirstFrame() {
+            firstFrameDone = true
+            hideMessage()
+            spinner.visibility = View.GONE
+        }
+        override fun onPlaybackStateChanged(state: Int) {
+            if (state == Player.STATE_READY) {
+                firstFrameDone = true
+                spinner.visibility = View.GONE
+            } else if (state == Player.STATE_BUFFERING && !userPaused) {
+                // rebuffering stall: show the wheel instead of a frozen/blank picture
+                spinner.visibility = View.VISIBLE
+            }
+        }
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            // v2.1.10: the instant anything that is NOT the viewer
+            // clears playWhenReady, undo it (posted, so the change
+            // settles first). This is the airtight form of the v2.1.9
+            // defence: v2.1.9 only recovered on window-focus return or
+            // a 5 s watchdog tick, and only in READY/BUFFERING — a
+            // pause landing in any other state, or one whose
+            // focus-return event never comes (IME/system-overlay
+            // churn on TV firmware), could still stick. The helper's
+            // guards keep it silent for a deliberate pause (userPaused
+            // is set first), for onStop (activityStarted is cleared
+            // first) and when no stream is loaded.
+            if (!playWhenReady) {
+                handler.post { resumeIfExternallyPaused() }
+            }
+        }
+    }
+
+    private fun createPlayer(): ExoPlayer {
+        return ExoPlayer.Builder(this, buildRenderersFactory()).build().also { p ->
+            p.addListener(playerListener)
+        }
     }
 
     // ---------- Player setup ----------
@@ -564,7 +591,21 @@ class MainActivity : Activity() {
             }
             setOnItemLongClickListener { _, _, pos, _ ->
                 val ch = groupChannels.getOrNull(pos) ?: return@setOnItemLongClickListener true
-                toggleFavourite(ch)
+                if (currentGroup == "Favourites" && !searchActive) {
+                    // v2.1.13: hold-OK on a favourite NO LONGER
+                    // removes it. On a TV with a sticky/worn remote
+                    // a plain OK press can register as a hold, and
+                    // favourites were vanishing by accident (it
+                    // happened to Pranto). The hold now opens the
+                    // reorder editor instead; removal lives there,
+                    // behind a deliberate Delete press, and only
+                    // persists on that editor's Save. Adding from
+                    // the home sections (toggleFavourite) is
+                    // unchanged, and search results still toggle.
+                    showFavOrderEditor()
+                } else {
+                    toggleFavourite(ch)
+                }
                 true
             }
         }
@@ -1093,13 +1134,15 @@ class MainActivity : Activity() {
             line.addView(chanView, LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
 
-            val rmView = settingsBtn("✕")
+            // v2.1.13: label spelled out ("Delete", was "✕") so the
+            // button's job is unmistakable; behaviour unchanged.
+            val rmView = settingsBtn("Delete")
             rmView.contentDescription = "Remove this shortcut"
             rmView.setOnClickListener {
                 editRows.remove(row)
                 rebuildSettingsRows()
             }
-            line.addView(rmView, LinearLayout.LayoutParams(dp(64),
+            line.addView(rmView, LinearLayout.LayoutParams(dp(110),
                 ViewGroup.LayoutParams.WRAP_CONTENT))
             settingsRowsBox.addView(line)
         }
@@ -1286,7 +1329,13 @@ class MainActivity : Activity() {
     }
 
     // Favourites order editor (v2.1.10; grab-and-move rework
-    // v2.1.11): a dialog over Settings, in the channel picker's dialog
+    // v2.1.11; v2.1.13: also reachable by hold-OK on a row of the
+    // Favourites section — the gesture that used to remove the
+    // favourite — and it is now where favourites are REMOVED: the
+    // 🗑 Delete button under the list, or the RED key, deletes the
+    // selected row from the working copy; the removal reaches the
+    // favourites set only on Save, exactly like a reorder).
+    // A dialog over Settings, in the channel picker's dialog
     // style. It works on a COPY of the current display order (which
     // seeds from the saved order, or from the old main-list order when
     // none is saved yet); only this dialog's Save writes
@@ -1425,6 +1474,21 @@ class MainActivity : Activity() {
             return true
         }
 
+        // v2.1.13: remove the selected row from the WORKING COPY —
+        // the 🗑 Delete button and the RED key both land here. While
+        // a row is grabbed it does nothing (drop or cancel the move
+        // first). Removing the last row is allowed: the list just
+        // shows empty, and Save then persists empty favourites.
+        // Nothing reaches the favourites set until Save (see the
+        // dialog's Save handler below).
+        fun deleteSelectedRow() {
+            if (grabbedPos >= 0) return
+            val pos = orderList.selectedItemPosition
+            if (pos !in working.indices) return
+            working.removeAt(pos)
+            refreshOrderRows(minOf(pos, working.size - 1))
+        }
+
         // One key handler shared by the list's key listener and the
         // dialog's key listener (the dialog is a separate window).
         // It consumes exactly the events it acts on, so no event is
@@ -1471,6 +1535,14 @@ class MainActivity : Activity() {
                         }
                         else -> return false
                     }
+                }
+                KeyEvent.KEYCODE_PROG_RED -> {
+                    // v2.1.13: RED removes the selected favourite
+                    // from the working copy (the 🗑 Delete button is
+                    // the same action, visible). Guarded inside
+                    // deleteSelectedRow while a row is grabbed.
+                    if (event.action == KeyEvent.ACTION_DOWN) deleteSelectedRow()
+                    return true
                 }
                 KeyEvent.KEYCODE_BACK -> {
                     if (grabbedPos >= 0 && event.action == KeyEvent.ACTION_DOWN) {
@@ -1531,11 +1603,19 @@ class MainActivity : Activity() {
             setOnKeyListener { _, keyCode, event -> handleEditorKey(keyCode, event) }
         }
         val hint = TextView(this).apply {
-            text = "Hold OK to pick up • ↑ ↓ to move • OK to drop"
+            text = "Hold OK to pick up • ↑ ↓ to move • OK to drop • RED / 🗑 removes"
             setTextColor(Color.parseColor("#999999"))
             textSize = 14f
             setPadding(0, 0, 0, dp(8))
         }
+        // 🗑 Delete button (v2.1.13): the visible, primary way to
+        // remove a favourite — a normal focusable settings-style
+        // button under the list, reachable by D-pad (Down from the
+        // list) and tappable on a phone. It deletes the SELECTED
+        // row from the working copy; Save persists, Cancel/Back
+        // discards, exactly like a reorder.
+        val deleteBtn = settingsBtn("🗑  Delete selected favourite")
+        deleteBtn.setOnClickListener { deleteSelectedRow() }
         // List height from the real screen height (same fit approach
         // as the number pad / channel picker), so the dialog never
         // overflows the screen.
@@ -1548,6 +1628,9 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             addView(orderList, LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, listH))
+            addView(deleteBtn, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10) })
         }
         val dlg = AlertDialog.Builder(this)
             .setTitle("Reorder favourites")
@@ -1555,7 +1638,23 @@ class MainActivity : Activity() {
             .setPositiveButton("Save") { _, _ ->
                 favOrder = working.toMutableList()
                 persistFavOrder()
+                // v2.1.13: rows deleted in this editor leave the
+                // favourites SET here, on Save — until now the
+                // working copy only ever reordered, so a name could
+                // never leave the set from this dialog. Deletions
+                // were staged on the copy, so Cancel/Back still
+                // loses nothing. The set and favOrder_v1 stay
+                // consistent: a removed channel leaves both.
+                val removedNames = favourites.filter { it !in working }
+                if (removedNames.isNotEmpty()) {
+                    favourites.removeAll(removedNames)
+                    prefs.edit().putStringSet("favs", HashSet(favourites)).apply()
+                }
                 settingsStatus.text = ""
+                // If the editor was opened from the Favourites
+                // section (hold-OK there), refresh that list so the
+                // new order/removals are what is on screen.
+                if (listVisible && !searchActive) refreshGroup(selectCurrent = false)
                 orderListRef = null
             }
             .setNegativeButton("Cancel") { _, _ -> orderListRef = null }
@@ -1990,9 +2089,16 @@ class MainActivity : Activity() {
         return 0
     }
 
-    private fun playChannel(index: Int, urlIdx: Int) {
+    private fun playChannel(index: Int, urlIdx: Int, keepStallLadder: Boolean = false) {
         val ch = channels.getOrNull(index) ?: return
         if (ch.urls.isEmpty()) { advanceAfterFailure(); return }
+        // Stall ladder bookkeeping (v2.1.13): a different channel or
+        // URL starts the ladder over; a watchdog recovery reload of
+        // the SAME stream keeps the ladder where it was, so the
+        // escalation survives its own reload/rebuild steps.
+        val newUrlIdx = urlIdx.coerceIn(0, ch.urls.size - 1)
+        val sameStream = index == currentIndex && newUrlIdx == currentUrlIdx
+        if (!sameStream || !keepStallLadder) resetStallLadder()
         // any pending digit entry is finished once a channel starts
         handler.removeCallbacks(commitDigits)
         if (digitBuffer.isNotEmpty()) {
@@ -2001,14 +2107,19 @@ class MainActivity : Activity() {
             osdView.visibility = View.GONE
         }
         currentIndex = index
-        currentUrlIdx = urlIdx.coerceIn(0, ch.urls.size - 1)
+        currentUrlIdx = newUrlIdx
         // changing channel always clears a pause
         userPaused = false
         pauseView.visibility = View.GONE
         prefs.edit().putString("lastName", ch.name).apply()
         loadStartedAt = System.currentTimeMillis()
         firstFrameDone = false
-        lastPosition = -1
+        // Fresh stall-watchdog clocks for this load (v2.1.13).
+        stallLastPos = -1
+        stallLastPosAt = loadStartedAt
+        stallBufferingSince = 0L
+        stallProgressSince = 0L
+        stallGraceUntil = loadStartedAt + STALL_LOAD_GRACE_MS
         spinner.visibility = View.VISIBLE
         val url = ch.urls[currentUrlIdx]
         val item = MediaItem.Builder()
@@ -2059,7 +2170,14 @@ class MainActivity : Activity() {
 
     private fun advanceAfterFailure() {
         showMessage("This channel is not working.\nMoving to the next one…", 3500)
-        handler.postDelayed({ zap(1) }, 3500)
+        val failedIndex = currentIndex
+        handler.postDelayed({
+            // v2.1.13: only auto-advance if the viewer is still on
+            // the channel that failed — the old code zapped 3.5 s
+            // later no matter what, yanking the viewer away from a
+            // channel they had chosen themselves in the meantime.
+            if (currentIndex == failedIndex) zap(1)
+        }, 3500)
     }
 
     private fun startWatchdog() {
@@ -2079,28 +2197,163 @@ class MainActivity : Activity() {
                         val now = System.currentTimeMillis()
                         if (!firstFrameDone && now - loadStartedAt > 10000) {
                             onStreamFailed()
-                        } else if (p.playbackState == Player.STATE_READY && p.playWhenReady) {
-                            val pos = p.currentPosition
-                            if (lastPosition >= 0 && pos == lastPosition && now - lastPositionAt > 25000) {
-                                // frozen stream: reload once, then fail over
-                                if (stallReloads < 1) {
-                                    stallReloads++
-                                    playChannel(currentIndex, currentUrlIdx)
-                                } else {
-                                    stallReloads = 0
-                                    onStreamFailed()
-                                }
-                                lastPosition = -1
-                            } else if (pos != lastPosition) {
-                                lastPosition = pos
-                                lastPositionAt = now
-                            }
                         }
+                        // The frozen-position branch that used to
+                        // live here (25 s of frozen position -> one
+                        // reload -> fail over) is REPLACED by the
+                        // v2.1.13 stall watchdog below: it sampled
+                        // too slowly, it never watched a BUFFERING
+                        // stall after the first frame, and its
+                        // reload counter was reset by
+                        // onRenderedFirstFrame — so a stream that
+                        // plays a few seconds, dies, reloads and
+                        // dies again looped on the same URL forever
+                        // without ever escalating.
                     }
                 } catch (e: Exception) { /* watchdog must never crash the app */ }
                 handler.postDelayed(this, 5000)
             }
         }, 5000)
+    }
+
+    // ---------- Stall watchdog (v2.1.13) ----------
+    // The freeze has now survived two rounds of pause-theory fixes,
+    // so this watchdog does not guess a cause: it DETECTS
+    // non-progress and recovers through an escalating ladder. It
+    // samples the player every ~2 s and watches the one signal that
+    // proves picture and sound are really flowing — the playback
+    // position advancing. Every freeze class stops it: an external
+    // pause (playWhenReady false — also still healed instantly by
+    // the v2.1.10 listener), a hung hardware decoder (READY,
+    // playWhenReady true, position frozen), a segment fetch that
+    // hangs or a live playlist that stops advancing (BUFFERING
+    // forever), a prepare that dies silently (IDLE with
+    // playWhenReady true and no error — a state NO earlier defence
+    // watched), and a player that fell behind the sliding HLS live
+    // window. Pranto's field description — picture AND sound dead,
+    // nothing recovers — matches the READY/BUFFERING/IDLE full
+    // stalls this covers.
+    //
+    // Hard guards: it never fires during a deliberate pause, while
+    // the app is backgrounded, while the network is known down
+    // (the network path owns that case), during the first
+    // STALL_LOAD_GRACE_MS after a channel change, or while a
+    // recovery step is inside its window. Recovery is invisible:
+    // no messages, no dialogs — the freeze simply ends.
+    private fun startStallWatchdog() {
+        handler.postDelayed(object : Runnable {
+            override fun run() {
+                try { stallTick() } catch (e: Exception) { /* watchdog must never crash the app */ }
+                handler.postDelayed(this, STALL_SAMPLE_MS)
+            }
+        }, STALL_SAMPLE_MS)
+    }
+
+    private fun stallTick() {
+        val p = player ?: return
+        val now = System.currentTimeMillis()
+        // Excluded states: just keep the timers fresh, so returning
+        // to playback never fires instantly.
+        if (!activityStarted || userPaused || networkDown || p.currentMediaItem == null) {
+            stallLastPosAt = now
+            stallBufferingSince = 0L
+            stallProgressSince = 0L
+            return
+        }
+        val state = p.playbackState
+        // Progress tracking. The ladder is forgiven only after
+        // SUSTAINED progress (STALL_PROGRESS_RESET_MS of continuous
+        // advance): a stream that plays a few seconds and dies
+        // again must keep escalating, not restart the ladder on
+        // every brief spurt — that reset-on-first-frame flaw is
+        // what let the old watchdog loop forever.
+        if (state == Player.STATE_READY || state == Player.STATE_BUFFERING) {
+            val pos = p.currentPosition
+            if (stallLastPos < 0) {
+                stallLastPos = pos
+                stallLastPosAt = now
+            } else if (pos != stallLastPos) {
+                if (stallProgressSince == 0L) stallProgressSince = now
+                stallLastPos = pos
+                stallLastPosAt = now
+                if (stallLadderStep != 0 &&
+                    now - stallProgressSince >= STALL_PROGRESS_RESET_MS) {
+                    resetStallLadder()
+                }
+            }
+        }
+        // Buffering clock (IDLE included, see header).
+        if (state == Player.STATE_BUFFERING || state == Player.STATE_IDLE) {
+            if (stallBufferingSince == 0L) stallBufferingSince = now
+        } else {
+            stallBufferingSince = 0L
+        }
+        if (now < stallGraceUntil) return
+        // A recovery step gets a clean window to work in; escalate
+        // only if progress has not resumed when it expires.
+        if (stallRecoveryAt != 0L && now - stallRecoveryAt < STALL_RECOVERY_WINDOW_MS) return
+        val readyStall = state == Player.STATE_READY && p.playWhenReady &&
+            stallLastPos >= 0 && now - stallLastPosAt >= STALL_READY_MS
+        val bufferStall = stallBufferingSince != 0L &&
+            now - stallBufferingSince >= STALL_BUFFERING_MS
+        if (readyStall || bufferStall) {
+            stallProgressSince = 0L
+            fireStallRecovery()
+        }
+    }
+
+    // The recovery ladder: each step runs only if the previous one
+    // did not restore sustained progress within its window. The
+    // ladder resets on sustained progress (stallTick) or when the
+    // stream changes (playChannel).
+    private fun fireStallRecovery() {
+        val p = player ?: return
+        when (stallLadderStep) {
+            0 -> {
+                // (1) Jump to the live edge — cures a player that
+                // fell behind the sliding HLS live window (its
+                // position sits outside the window and nothing
+                // plays, with no error).
+                try { p.seekToDefaultPosition() } catch (e: Exception) { }
+                p.playWhenReady = true
+            }
+            1 -> {
+                // (2) Reload the same URL from scratch.
+                playChannel(currentIndex, currentUrlIdx, keepStallLadder = true)
+            }
+            2 -> {
+                // (3) Rebuild the player itself — the only cure
+                // for a hung hardware decoder instance on a cheap
+                // TV chip: a reload reuses the same wedged
+                // decoder, a fresh player does not.
+                rebuildPlayer()
+            }
+            else -> {
+                // (4) Give this URL up: the existing failover
+                // moves to the channel's next backup URL, or on
+                // to the next channel when none are left.
+                resetStallLadder()
+                onStreamFailed()
+                return
+            }
+        }
+        stallLadderStep++
+        stallRecoveryAt = System.currentTimeMillis()
+    }
+
+    private fun rebuildPlayer() {
+        val old = player
+        playerView.player = null
+        try { old?.release() } catch (e: Exception) { }
+        val np = createPlayer()
+        player = np
+        playerView.player = np
+        playChannel(currentIndex, currentUrlIdx, keepStallLadder = true)
+    }
+
+    private fun resetStallLadder() {
+        stallLadderStep = 0
+        stallRecoveryAt = 0L
     }
 
     private fun registerNetworkWatch() {
@@ -2116,10 +2369,31 @@ class MainActivity : Activity() {
                     handler.post { showMessage("No internet, trying again…", 0) }
                 }
                 override fun onAvailable(network: Network) {
+                    // v2.1.13 ROOT-CAUSE FIX (relaunch freeze):
+                    // onAvailable does not only fire after a real
+                    // loss. It also fires once at registration when a
+                    // network is already up, and — the dangerous one
+                    // — when a freshly-booted TV finishes validating
+                    // its network a few SECONDS after the app has
+                    // started, while a channel is already playing.
+                    // The old code re-prepared the playing stream on
+                    // EVERY onAvailable; that mid-playback
+                    // re-prepare, landing on a cold TV's still-warming
+                    // decoder, is the app's own machinery producing
+                    // exactly the field pattern "fresh install fine,
+                    // after a TV restart it plays a few seconds and
+                    // hard-freezes". Now the reload happens ONLY when
+                    // recovering from an actual loss (onLost set
+                    // networkDown) or when nothing is loaded at all.
+                    // A healthy playing stream is never touched.
+                    val wasDown = networkDown
                     networkDown = false
                     handler.post {
                         hideMessage()
-                        playChannel(currentIndex, currentUrlIdx)
+                        val pl = player
+                        if (wasDown || pl == null || pl.currentMediaItem == null) {
+                            playChannel(currentIndex, currentUrlIdx)
+                        }
                     }
                 }
             })
@@ -2415,10 +2689,18 @@ class MainActivity : Activity() {
                 if (parsed.size >= 5) {
                     try { File(filesDir, "channels.m3u").writeText(body) } catch (e: Exception) { }
                     runOnUiThread {
+                        // A list refresh NEVER touches the playing
+                        // stream (v2.1.13, audited): the player holds
+                        // its own media item, and this block only
+                        // swaps the list data, re-points currentIndex
+                        // at the same channel NAME in the new list,
+                        // and refreshes the list UI if it is open.
+                        // Playback continues byte-for-byte undisturbed.
                         val curName = channels.getOrNull(currentIndex)?.name
                         channels = parsed
                         val ni = if (curName != null) channels.indexOfFirst { it.name == curName } else -1
                         if (ni >= 0) currentIndex = ni
+                        else if (currentIndex >= channels.size) currentIndex = 0
                         if (listVisible) {
                             if (searchActive) refreshSearchResults()
                             else refreshGroup(selectCurrent = true)
