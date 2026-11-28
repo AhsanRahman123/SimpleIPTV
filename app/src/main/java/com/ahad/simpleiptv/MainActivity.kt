@@ -3961,13 +3961,32 @@ class MainActivity : Activity() {
                 KeyEvent.KEYCODE_CHANNEL_DOWN -> { if (down) moveListSelection(1); return true }
                 KeyEvent.KEYCODE_BACK -> {
                     if (down) {
-                        // A pending digit jump is cancelled first
-                        // (v2.1.21) — the fullscreen Back rule. Then
-                        // Back steps out of the search box (back to
-                        // the channel rows, filter cleared); only a
-                        // Back with focus in the list closes the list.
+                        // Back is a staircase (v2.1.21), each press
+                        // stepping one level and the earlier steps
+                        // keeping their priority:
+                        //  (1) a pending digit jump is cancelled —
+                        //      the fullscreen Back rule;
+                        //  (2) focus in the search box steps back to
+                        //      the channel rows, filter cleared (the
+                        //      long-standing search step);
+                        //  (3) in the plain-rows state (no filter
+                        //      active) with the selection BELOW row
+                        //      0, Back JUMPS TO THE TOP — row 0
+                        //      selected, the list stays open. With
+                        //      the open-on-current-channel default,
+                        //      the staircase reads: open at the
+                        //      playing channel's row → Back → top
+                        //      of the list → Back → closed;
+                        //  (4) already at row 0 (or a search filter
+                        //      still active with focus on the rows,
+                        //      where step 3 does not apply) — Back
+                        //      closes the list, as it always has.
                         if (digitBuffer.isNotEmpty()) cancelDigitBuffer()
-                        else if (searchField.hasFocus()) leaveSearchBox() else hideList()
+                        else if (searchField.hasFocus()) leaveSearchBox()
+                        else if (!searchActive && listView.selectedItemPosition > 0) {
+                            listView.setSelection(0)
+                        }
+                        else hideList()
                     }
                     return true
                 }
