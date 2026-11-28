@@ -118,6 +118,7 @@ class MainActivity : Activity() {
     private var favourites: MutableSet<String> = mutableSetOf()
 
     // watchdog state
+    private var activityStarted = false
     private var loadStartedAt = 0L
     private var firstFrameDone = false
     private var lastPosition = -1L
@@ -866,6 +867,11 @@ class MainActivity : Activity() {
                     pickList.requestFocus()
                     true
                 }
+                // Volume keys are never consumed (v2.1.9), not even in
+                // this dialog: they fall through to the system volume.
+                keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
+                    keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
+                    keyCode == KeyEvent.KEYCODE_VOLUME_MUTE -> false
                 else -> false
             }
         }
@@ -1385,6 +1391,14 @@ class MainActivity : Activity() {
             override fun run() {
                 try {
                     val p = player
+                    // v2.1.9 backstop: recover a player paused by
+                    // something other than the viewer (e.g. the system
+                    // volume UI's focus/lifecycle churn), even while
+                    // the channel list is open. The helper's own guards
+                    // (userPaused / networkDown / foreground / state)
+                    // keep it from ever fighting a deliberate pause,
+                    // a failover, or a backgrounded app.
+                    if (p != null) resumeIfExternallyPaused()
                     if (p != null && !listVisible && !networkDown && !userPaused) {
                         val now = System.currentTimeMillis()
                         if (!firstFrameDone && now - loadStartedAt > 10000) {
@@ -1495,6 +1509,15 @@ class MainActivity : Activity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val down = event.action == KeyEvent.ACTION_DOWN
+        // Volume keys (v2.1.9): NEVER consumed by this app, in any state.
+        // They go straight back to the framework untouched, so the TV's
+        // own volume control always works — see resumeIfExternallyPaused()
+        // for the playback freeze this pairs with.
+        if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
+            event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN ||
+            event.keyCode == KeyEvent.KEYCODE_VOLUME_MUTE) {
+            return super.dispatchKeyEvent(event)
+        }
         if (settingsVisible) {
             // Settings has its own focus navigation; digit keys belong to
             // its dialogs, never to the jump buffer. Back leaves WITHOUT
@@ -1595,8 +1618,46 @@ class MainActivity : Activity() {
         return super.dispatchKeyEvent(event)
     }
 
-    override fun onStart() { super.onStart(); if (!userPaused) player?.play() }
-    override fun onStop() { super.onStop(); player?.pause() }
+    override fun onStart() {
+        super.onStart()
+        activityStarted = true
+        if (!userPaused) player?.play()
+    }
+    override fun onStop() { super.onStop(); activityStarted = false; player?.pause() }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // The system volume UI has just dismissed / focus is back: undo
+        // any pause that churn caused (v2.1.9, see below).
+        if (hasFocus) resumeIfExternallyPaused()
+    }
+
+    // v2.1.9 — the volume-down freeze. Diagnosis: this app never handled
+    // volume keys at all (they fell through dispatchKeyEvent untouched),
+    // but it was defenceless around the system volume UI that a volume
+    // press raises on the TV: that UI takes window focus, and the churn
+    // can leave the player paused via the onStop() path — while NOTHING
+    // in the app would ever start it again. togglePause() was the only
+    // resume and it needs a deliberate press; the watchdog's frozen-
+    // stream branch requires playWhenReady, so a player sitting paused
+    // with playWhenReady=false (userPaused never set, no "Paused"
+    // badge shown) stayed frozen forever — exactly the field symptom.
+    // Defence: a pause the viewer did not ask for is never allowed to
+    // stick. On window-focus return, and every watchdog tick, if the
+    // viewer has not paused, the network is up, the app is in the
+    // foreground and a loaded stream is sitting paused, press play
+    // again. A deliberate pause sets userPaused first, so it is never
+    // overridden; error/failover states (IDLE/ENDED) are left to the
+    // failover logic, and a stopped (backgrounded) app stays silent.
+    private fun resumeIfExternallyPaused() {
+        val p = player ?: return
+        if (!activityStarted || userPaused || networkDown) return
+        if (!p.playWhenReady &&
+            (p.playbackState == Player.STATE_READY ||
+                p.playbackState == Player.STATE_BUFFERING)) {
+            p.play()
+        }
+    }
     override fun onDestroy() { super.onDestroy(); player?.release(); player = null }
 
     // ---------- Channel list loading ----------
