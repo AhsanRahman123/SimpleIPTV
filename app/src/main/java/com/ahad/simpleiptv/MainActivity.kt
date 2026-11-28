@@ -66,6 +66,7 @@ import java.net.URL
 import java.util.Date
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
+import kotlin.system.exitProcess
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -91,6 +92,10 @@ class MainActivity : Activity() {
         const val SETTINGS_CODE = "7612"
         // Digit-entry window: a jump commits 2 s after the LAST digit.
         const val DIGIT_WINDOW_MS = 2000L
+        // Hold-Back force close (v2.1.22): holding Back continuously
+        // for this long force-closes the app from any state — the
+        // emergency exit. See the tracking hook in dispatchKeyEvent.
+        const val BACK_HOLD_EXIT_MS = 3000L
         // Stall watchdog (v2.1.13): how often the player's position is
         // sampled, and how long each kind of non-progress may last
         // before the recovery ladder steps in. See startStallWatchdog().
@@ -290,6 +295,18 @@ class MainActivity : Activity() {
     private var lastResumeOutcome = ""
 
     private var digitBuffer = ""
+    // Hold-Back force close (v2.1.22): backHeld is true between a
+    // Back ACTION_DOWN (repeatCount 0) and its ACTION_UP, and the
+    // force-close runnable is armed on that down and disarmed on
+    // the up. The tracking in dispatchKeyEvent is purely
+    // observational — the event always falls through to the normal
+    // Back handling, so short presses, and holds under 3 s (whose
+    // repeat events re-fire the normal action, exactly as they
+    // always have), are untouched; only a hold still in progress
+    // when BACK_HOLD_EXIT_MS crosses kills the app, mid-hold,
+    // without waiting for the key to come up.
+    private var backHeld = false
+    private val forceCloseRunnable = Runnable { forceCloseApp() }
     // Digit readout inside the open channel list (v2.1.21): the
     // list panel is added to the root AFTER the OSD, so it draws
     // OVER it — while the list is open, the typed digits are also
@@ -3811,8 +3828,42 @@ class MainActivity : Activity() {
         panelHint.text = panelHintDefault
     }
 
+    // The emergency exit itself (v2.1.22): log the death first —
+    // the playback log survives process death, so the next launch
+    // shows this exit was deliberate — then end the task and kill
+    // the process outright. The guards make a stale timer
+    // harmless: it can only act while the key is still held and
+    // the activity is not already on its way out.
+    private fun forceCloseApp() {
+        if (!backHeld || isFinishing) return
+        plog("EXIT", "Back held over 3 s - force closing the app (v2.1.22 emergency exit)")
+        finishAndRemoveTask()
+        exitProcess(0)
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val down = event.action == KeyEvent.ACTION_DOWN
+        // Hold-Back force close (v2.1.22): arm the 3 s timer on a
+        // fresh Back down, disarm it on the up. NOTHING is consumed
+        // or altered here — execution falls through to every state
+        // branch below exactly as before, so all short-press Back
+        // behaviour (which fires on ACTION_DOWN in every state) is
+        // preserved byte-for-byte in effect, and a hold that ends
+        // before 3 s is simply a long short-press under the old
+        // rules. Only a hold still in progress at 3 s force-closes.
+        if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+            when (event.action) {
+                KeyEvent.ACTION_DOWN -> if (event.repeatCount == 0) {
+                    backHeld = true
+                    handler.removeCallbacks(forceCloseRunnable)
+                    handler.postDelayed(forceCloseRunnable, BACK_HOLD_EXIT_MS)
+                }
+                KeyEvent.ACTION_UP -> {
+                    backHeld = false
+                    handler.removeCallbacks(forceCloseRunnable)
+                }
+            }
+        }
         // Playback log (v2.1.14): record the arrival of the keys that
         // can affect playback (media keys, OK, volume) with their
         // timestamps — if the TV or CEC injects a PAUSE seconds after
@@ -4181,7 +4232,14 @@ class MainActivity : Activity() {
             plog("RESUME", "playWhenReady=false, state=${playbackStateName(state)}: $outcome")
         }
     }
-    override fun onDestroy() { super.onDestroy(); player?.release(); player = null }
+    override fun onDestroy() {
+        // v2.1.22: a pending hold-Back timer must never outlive the
+        // activity (its guards already make it a no-op, this is the
+        // belt-and-braces removal).
+        backHeld = false
+        handler.removeCallbacks(forceCloseRunnable)
+        super.onDestroy(); player?.release(); player = null
+    }
 
     // ---------- Channel list loading ----------
 
