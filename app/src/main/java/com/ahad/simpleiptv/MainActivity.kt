@@ -66,6 +66,22 @@ class MainActivity : Activity() {
         const val SETTINGS_CODE = "7612"
         // Digit-entry window: a jump commits 2 s after the LAST digit.
         const val DIGIT_WINDOW_MS = 2000L
+        // Search triggers (v2.1.7): the family of remote keys that all
+        // mean "search" on one TV remote or another — the dedicated
+        // Search key, Menu and its CEC/TV contents-menu forms, Guide,
+        // Info, DVR, Help, timer-programming, top-menu and teletext.
+        // Whichever of these a given remote actually sends, the search
+        // box gets focus the same way. Deliberately NOT in this set
+        // (system keys / other jobs): SETTINGS, HOME, ASSIST,
+        // VOICE_ASSIST, MEDIA_RECORD, TV, TV_INPUT, WINDOW, BOOKMARK,
+        // CAPTIONS, ALL_APPS, APP_SWITCH, ACCESSIBILITY,
+        // CONTEXTUAL_SEARCH. Adding a future equivalent = one entry here.
+        val SEARCH_TRIGGER_KEYS = setOf(
+            KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_TV_CONTENTS_MENU,
+            KeyEvent.KEYCODE_TV_MEDIA_CONTEXT_MENU, KeyEvent.KEYCODE_SEARCH,
+            KeyEvent.KEYCODE_INFO, KeyEvent.KEYCODE_GUIDE, KeyEvent.KEYCODE_DVR,
+            KeyEvent.KEYCODE_TV_TIMER_PROGRAMMING, KeyEvent.KEYCODE_HELP,
+            KeyEvent.KEYCODE_MEDIA_TOP_MENU, KeyEvent.KEYCODE_TV_TELETEXT)
     }
 
     private var channels = mutableListOf<Channel>()
@@ -93,6 +109,7 @@ class MainActivity : Activity() {
     // so leaving search returns to the category that was showing before.
     private var searchActive = false
     private var searchQuery = ""
+    private var suppressSearchWatch = false
     private lateinit var searchBar: LinearLayout
     private lateinit var searchField: EditText
 
@@ -270,30 +287,6 @@ class MainActivity : Activity() {
         }
     }
 
-    // 🔍 header button (v2.1.7): same look/behaviour as the ◀ ▶ nav
-    // buttons — tappable on phones, remote-focusable + OK-activatable
-    // on TV. Opens the search state in the list panel.
-    private fun searchButton(): View {
-        val bg = android.graphics.drawable.StateListDrawable().apply {
-            addState(intArrayOf(android.R.attr.state_focused),
-                ColorDrawable(Color.parseColor("#42A5F5")))
-            addState(intArrayOf(android.R.attr.state_pressed),
-                ColorDrawable(Color.parseColor("#42A5F5")))
-            addState(intArrayOf(), ColorDrawable(Color.parseColor("#2A3646")))
-        }
-        return TextView(this).apply {
-            text = "🔍"
-            setTextColor(Color.WHITE)
-            textSize = 24f
-            gravity = Gravity.CENTER
-            background = bg
-            isFocusable = true
-            isClickable = true
-            contentDescription = "Search channels"
-            setOnClickListener { openSearch() }
-        }
-    }
-
     private fun buildUi() {
         val root = FrameLayout(this)
         root.setBackgroundColor(Color.BLACK)
@@ -390,23 +383,26 @@ class MainActivity : Activity() {
         headerRow.addView(groupTitle, LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         headerRow.addView(navButton("▶", 1), LinearLayout.LayoutParams(dp(72), dp(64)))
-        headerRow.addView(searchButton(), LinearLayout.LayoutParams(dp(64), dp(64)).apply {
-            leftMargin = dp(8)
-        })
         panel.addView(headerRow, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(6) })
 
-        // Search bar (v2.1.7): hidden until the 🔍 header button is used.
-        // Typing filters channels by name across ALL categories into the
-        // same list below (OK plays, hold OK toggles favourite — unchanged
-        // handlers, they just read groupChannels). Back closes search and
-        // returns to the category that was showing before.
+        // Search box (v2.1.7, final design): a permanent row at the TOP
+        // of the list panel, above the category header — part of the
+        // list view, not a separate screen and NOT a header button (a
+        // focusable header button would sit in the TV focus path; this
+        // box is only ever reached via a remote search-trigger key, by
+        // moving focus up from the list, or by tapping it on a phone).
+        // The normal OK-open never lands here: showList() focuses the
+        // channel rows exactly as before. Typing filters channels by
+        // name across ALL categories into the list below (OK plays,
+        // hold OK toggles favourite — the unchanged handlers just read
+        // groupChannels); clearing the text restores the current
+        // category's list.
         searchBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            visibility = View.GONE
-            setPadding(0, dp(2), 0, dp(8))
+            setPadding(0, 0, 0, dp(10))
         }
         searchField = EditText(this).apply {
             inputType = InputType.TYPE_CLASS_TEXT
@@ -414,13 +410,20 @@ class MainActivity : Activity() {
             setSingleLine(true)
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#8A94A6"))
-            hint = "Type a channel name…"
+            hint = "Search channels…"
             textSize = 22f
             setPadding(dp(12), dp(8), dp(12), dp(8))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#1B2531"))
                 setStroke(dp(1), Color.parseColor("#3A4A5F"))
                 cornerRadius = dp(8).toFloat()
+            }
+            // While the box has focus the on-screen keyboard must not
+            // cover the results list; restored when focus leaves it.
+            setOnFocusChangeListener { _, hasFocus ->
+                window.setSoftInputMode(
+                    if (hasFocus) WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                    else WindowManager.LayoutParams.SOFT_INPUT_ADJUST_UNSPECIFIED)
             }
             // Never trap remote focus inside the text field (same escape
             // pattern as the number-pad field): arrows at the text edges,
@@ -457,8 +460,14 @@ class MainActivity : Activity() {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
                 override fun afterTextChanged(s: Editable?) {
-                    if (searchActive) {
-                        searchQuery = s?.toString()?.trim() ?: ""
+                    if (suppressSearchWatch || !listVisible) return
+                    searchQuery = s?.toString()?.trim() ?: ""
+                    if (searchQuery.isEmpty()) {
+                        // Filter cleared: back to the current category.
+                        searchActive = false
+                        refreshGroup(selectCurrent = false)
+                    } else {
+                        searchActive = true
                         refreshSearchResults()
                     }
                 }
@@ -466,31 +475,11 @@ class MainActivity : Activity() {
         }
         searchBar.addView(searchField, LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        val searchClose = TextView(this).apply {
-            text = "✕"
-            setTextColor(Color.WHITE)
-            textSize = 22f
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.CENTER
-            background = android.graphics.drawable.StateListDrawable().apply {
-                addState(intArrayOf(android.R.attr.state_focused),
-                    ColorDrawable(Color.parseColor("#42A5F5")))
-                addState(intArrayOf(android.R.attr.state_pressed),
-                    ColorDrawable(Color.parseColor("#42A5F5")))
-                addState(intArrayOf(), ColorDrawable(Color.parseColor("#2A3646")))
-            }
-            isFocusable = true
-            isClickable = true
-            contentDescription = "Close search"
-            setOnClickListener { closeSearch() }
-        }
-        searchBar.addView(searchClose, LinearLayout.LayoutParams(dp(56), dp(52)).apply {
-            leftMargin = dp(8)
-        })
-        panel.addView(searchBar)
+        // Index 0 = above the category header row added just before.
+        panel.addView(searchBar, 0)
 
         val hint = TextView(this).apply {
-            text = "◀ ▶ = group • Hold OK = favourite ★ • Coloured button = Favourites • 🔍 = search"
+            text = "◀ ▶ = group • Hold OK = favourite ★ • Coloured button = Favourites • Info / Menu key = search"
             setTextColor(Color.parseColor("#8A94A6"))
             textSize = 16f
             setPadding(dp(6), 0, 0, dp(8))
@@ -853,6 +842,33 @@ class MainActivity : Activity() {
             .setView(box)
             .setNegativeButton("Cancel", null)
             .create()
+        // Search-trigger keys while the picker is open jump straight to
+        // its search field (the dialog is a separate window, so the
+        // activity's dispatchKeyEvent never sees these keys). No extra
+        // focusable button is added for this.
+        dlg.setOnKeyListener { _, keyCode, event ->
+            when {
+                keyCode in SEARCH_TRIGGER_KEYS && event.action == KeyEvent.ACTION_DOWN -> {
+                    field.requestFocus()
+                    field.setSelection(field.text.length)
+                    val imm2 = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                    imm2.showSoftInput(field, InputMethodManager.SHOW_IMPLICIT)
+                    true
+                }
+                // Back steps out of the search field ONLY: the typed
+                // filter clears (the watcher restores the full available
+                // list) and focus returns to the picker list — the
+                // picker itself stays open, exactly like the main list's
+                // search box. Back from the list itself still cancels.
+                keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_DOWN &&
+                    field.hasFocus() -> {
+                    if (field.text.isNotEmpty()) field.setText("")
+                    pickList.requestFocus()
+                    true
+                }
+                else -> false
+            }
+        }
         dlg.show()
         // If the phone keyboard opens, the dialog resizes instead of
         // being covered (same as the number pad).
@@ -1095,7 +1111,7 @@ class MainActivity : Activity() {
     }
 
     private fun hideList() {
-        if (searchActive) resetSearch()
+        resetSearch()
         listVisible = false
         panel.visibility = View.GONE
         playerView.requestFocus()
@@ -1119,9 +1135,9 @@ class MainActivity : Activity() {
     }
 
     private fun switchGroup(delta: Int) {
-        // Switching category leaves search mode: the search bar closes
-        // and the switch lands on the target category's own list.
-        if (searchActive) resetSearch()
+        // Switching category leaves search behind: any filter is
+        // cleared and the switch lands on the target category's list.
+        resetSearch()
         val groups = availableGroups()
         if (groups.isEmpty()) return
         var i = groups.indexOf(currentGroup)
@@ -1150,6 +1166,19 @@ class MainActivity : Activity() {
         }
     }
 
+    // CH+/CH− in the open list (v2.1.7): step the selection one row,
+    // clamped at both ends — the list-key twin of the fullscreen zap
+    // (which already maps CHANNEL_UP/DOWN exactly like D-pad Up/Down).
+    // Holding the button repeats the step, like holding D-pad in a list.
+    private fun moveListSelection(delta: Int) {
+        val count = adapter.count
+        if (count == 0) return
+        val cur = listView.selectedItemPosition
+        val next = ((if (cur >= 0) cur else 0) + delta).coerceIn(0, count - 1)
+        if (!listView.hasFocus()) listView.requestFocus()
+        listView.setSelection(next)
+    }
+
     private fun toggleFavourite(ch: Channel) {
         if (favourites.contains(ch.name)) favourites.remove(ch.name) else favourites.add(ch.name)
         prefs.edit().putStringSet("favs", favourites).apply()
@@ -1167,7 +1196,7 @@ class MainActivity : Activity() {
     // explains how to add channels.
     private fun goToFavourites() {
         if (channels.isEmpty()) return
-        if (searchActive) resetSearch()
+        resetSearch()
         if (!listVisible) {
             listVisible = true
             currentGroup = "Favourites"
@@ -1191,50 +1220,64 @@ class MainActivity : Activity() {
         imm.hideSoftInputFromWindow(searchField.windowToken, 0)
     }
 
-    private fun openSearch() {
+    // Search-trigger entry: if the list is closed it opens the normal
+    // way first (current category, current channel), and THEN focus
+    // lands on the search box at the top. If the list is already open,
+    // the trigger just moves focus up to the box. The box text/filter
+    // is left exactly as it was.
+    private fun onSearchTrigger() {
         if (channels.isEmpty()) return
-        searchActive = true
-        searchQuery = ""
-        searchBar.visibility = View.VISIBLE
-        // Clearing the field fires the watcher, which fills the results;
-        // refresh explicitly too in case the field was already empty.
-        searchField.setText("")
-        refreshSearchResults()
-        // The on-screen keyboard must not cover the results list.
-        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-        searchField.requestFocus()
-        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-        imm.showSoftInput(searchField, InputMethodManager.SHOW_IMPLICIT)
+        if (!listVisible) showList()
+        focusSearchBox()
     }
 
-    // Silent state reset (no list refresh): used when the list is closed
+    private fun focusSearchBox() {
+        // Posted: when the list has just opened, showList()'s own focus
+        // move to the channel rows must land first, then the box wins.
+        searchField.post {
+            if (!listVisible || settingsVisible) return@post
+            searchField.requestFocus()
+            searchField.setSelection(searchField.text.length)
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+            imm.showSoftInput(searchField, InputMethodManager.SHOW_IMPLICIT)
+        }
+    }
+
+    // Back while focus is in the search box steps back ONE level: any
+    // active filter is cleared (the full current-category list comes
+    // back, selected on the current channel) and focus returns to the
+    // channel rows. A further Back is the normal list Back (close).
+    private fun leaveSearchBox() {
+        if (searchActive) {
+            suppressSearchWatch = true
+            searchField.setText("")
+            suppressSearchWatch = false
+            searchActive = false
+            searchQuery = ""
+            refreshGroup(selectCurrent = true)
+        }
+        hideKeyboard()
+        focusListRow()
+    }
+
+    // Silent state reset (no list refresh): used when the list closes
     // or a category/colour jump is about to refresh the list itself.
     private fun resetSearch() {
+        suppressSearchWatch = true
+        if (searchField.text.isNotEmpty()) searchField.setText("")
+        suppressSearchWatch = false
         searchActive = false
         searchQuery = ""
         hideKeyboard()
-        searchBar.visibility = View.GONE
-        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_UNSPECIFIED)
-    }
-
-    // Back / ✕ from search: return to the category that was showing
-    // before the search, with focus back in its list.
-    private fun closeSearch() {
-        if (!searchActive) return
-        resetSearch()
-        refreshGroup(selectCurrent = true)
-        focusListRow()
     }
 
     private fun refreshSearchResults(keepSelection: Boolean = false) {
         val q = searchQuery
-        val results = if (q.isEmpty()) channels.toList()
-            else channels.filter { it.name.contains(q, ignoreCase = true) }
+        val results = channels.filter { it.name.contains(q, ignoreCase = true) }
         val prevPos = listView.selectedItemPosition
         groupChannels = results
         groupTitle.text = when {
             results.isEmpty() -> "Search — nothing found"
-            q.isEmpty() -> "Search — all channels"
             else -> "Search: $q"
         }
         adapter.clear()
@@ -1470,15 +1513,36 @@ class MainActivity : Activity() {
             if (down && event.repeatCount == 0 && digitBuffer.isEmpty()) goToFavourites()
             return true
         }
+        // Search triggers (v2.1.7): the whole SEARCH_TRIGGER_KEYS family
+        // (Search, Menu + its CEC/TV forms, Guide, Info, DVR, Help, …)
+        // does one thing — put focus on the search box at the top of
+        // the channel list, opening the list first if it was closed.
+        // Consumed here in ALL states below Settings, so MENU in
+        // particular can never fall through to an options menu (this
+        // app has none — the only legacy Menu handling was "open the
+        // list" in fullscreen, which this trigger now supersedes: it
+        // opens the list too, landing on the search box). While a digit
+        // jump is being typed the triggers are ignored, like the
+        // colour keys. In the shortcut picker dialog, the dialog's own
+        // key listener gives these keys the same job for its field.
+        if (event.keyCode in SEARCH_TRIGGER_KEYS) {
+            if (down && event.repeatCount == 0 && digitBuffer.isEmpty()) onSearchTrigger()
+            return true
+        }
         if (listVisible) {
             when (event.keyCode) {
                 KeyEvent.KEYCODE_DPAD_LEFT -> { if (down) switchGroup(-1); return true }
                 KeyEvent.KEYCODE_DPAD_RIGHT -> { if (down) switchGroup(1); return true }
+                // CH+/CH− (v2.1.7) move the list selection exactly like
+                // D-pad Up/Down (fullscreen zapping already used them).
+                KeyEvent.KEYCODE_CHANNEL_UP -> { if (down) moveListSelection(-1); return true }
+                KeyEvent.KEYCODE_CHANNEL_DOWN -> { if (down) moveListSelection(1); return true }
                 KeyEvent.KEYCODE_BACK -> {
                     if (down) {
-                        // Back in search returns to the previous category
-                        // list; only a second Back closes the list itself.
-                        if (searchActive) closeSearch() else hideList()
+                        // Back steps out of the search box first (back
+                        // to the channel rows, filter cleared); only a
+                        // Back with focus in the list closes the list.
+                        if (searchField.hasFocus()) leaveSearchBox() else hideList()
                     }
                     return true
                 }
@@ -1498,8 +1562,8 @@ class MainActivity : Activity() {
                 }
                 return true
             }
-            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
-            KeyEvent.KEYCODE_MENU -> { if (down) showList(); return true }
+            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT ->
+                { if (down) showList(); return true }
             KeyEvent.KEYCODE_BACK -> {
                 if (down) {
                     if (digitBuffer.isNotEmpty()) cancelDigitBuffer() else showList()
