@@ -158,14 +158,15 @@ class MainActivity : Activity() {
     private var currentGroup = "Favourites"
     private var groupChannels: List<Channel> = emptyList()
     // The SECTION the PLAYING channel was reached through
-    // ("Favourites" or SECTION_CHANNELS). Since v2.1.16 the OSD no
-    // longer reads it — the readout always shows the channel-list
-    // number — but two things still start from it: a fullscreen
-    // digit jump resolves inside this section, and zapping steps
-    // from this section's slot of the playing channel (a favourite
-    // reached via Favourites steps from its Favourites slot, not
-    // its channel-list slot). Updated inside playChannel only —
-    // see its context rule there.
+    // ("Favourites" or SECTION_CHANNELS). Neither the OSD (the
+    // readout always shows the channel-list number, v2.1.16) nor
+    // digit jumps (positions always resolve in the channel list,
+    // v2.1.17) read it — the ONE thing that still starts from it
+    // is zapping, which steps from this section's slot of the
+    // playing channel (a favourite reached via Favourites steps
+    // from its Favourites slot, not its channel-list slot).
+    // Updated inside playChannel only — see its context rule
+    // there.
     private var playContextSection: String = SECTION_CHANNELS
 
     // Channel search (v2.1.7): a search state inside the list panel. While
@@ -311,9 +312,10 @@ class MainActivity : Activity() {
         val startIdx = findStartChannel()
         // The deterministic start's arrival section (v2.1.16): a
         // start on the first favourite is a Favourites arrival;
-        // otherwise the channel-list section. (Only the digit/zap
-        // context reads this — the OSD always shows the
-        // channel-list number.)
+        // otherwise the channel-list section. (Only the zap
+        // starting slot reads this — the OSD always shows the
+        // channel-list number, and digit jumps always resolve
+        // in the channel list.)
         playChannel(startIdx, 0, contextSection =
             if (orderedFavouriteChannels().isNotEmpty()) "Favourites"
             else SECTION_CHANNELS)
@@ -835,24 +837,24 @@ class MainActivity : Activity() {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                 val v = super.getView(position, convertView, parent) as TextView
                 val ch = getItem(position)!!
-                // Row text (v2.1.16): "<number>  <★ if favourite><name> (<tag>)".
-                // The number is the channel's position in the ONE
-                // channel list — while browsing that section the
-                // adapter holds the list in order, so the row
-                // position IS the number; search results span the
-                // whole list, so there the number is looked up in
-                // it. Favourites-section rows are unchanged from
-                // before: the number is the Favourites position,
-                // the star shows (every row there is a favourite),
-                // and there is no tag — the section itself already
-                // says what they are. The tag is the channel's own
-                // type from the m3u group — permanent; only the
-                // number moves when the list is reordered.
-                val num = if (searchActive) effectiveChannels().indexOf(ch) + 1
-                          else position + 1
+                // Row text: "<number>  <★ if favourite><name> (<tag>)".
+                // ONE number space (v2.1.17): the number is the
+                // channel's position in the ONE channel list, in
+                // every section — while browsing All Channels the
+                // adapter holds that list in order, so the row
+                // position IS the number; in the Favourites section
+                // and in search results the number is looked up in
+                // the channel list, so a favourite shows the same
+                // number here as everywhere else (it is also the
+                // number to type to reach it). The star marks
+                // favourites (every Favourites-section row has
+                // one). The tag is the channel's own type from the
+                // m3u group — permanent; only the number moves
+                // when the list is reordered.
+                val num = if (!searchActive && currentGroup == SECTION_CHANNELS) position + 1
+                          else effectiveChannels().indexOf(ch) + 1
                 val star = if (favourites.contains(ch.name)) "★ " else ""
-                val tag = if (!searchActive && currentGroup == "Favourites") ""
-                          else if (ch.group.isNotBlank()) " (${ch.group})" else ""
+                val tag = if (ch.group.isNotBlank()) " (${ch.group})" else ""
                 v.text = "$num.  $star${ch.name}$tag"
                 v.setTextColor(Color.WHITE)
                 v.textSize = 27f
@@ -869,10 +871,10 @@ class MainActivity : Activity() {
                 val ch = groupChannels.getOrNull(pos) ?: return@setOnItemClickListener
                 hideList()
                 // Picked from the section on screen: that section is
-                // the channel's arrival context (v2.1.16) — the
-                // fullscreen digit jumps and the zap starting slot
-                // read it. Search results pass no context, which
-                // defaults to the channel-list section.
+                // the channel's arrival context (v2.1.16) — only
+                // the zap starting slot reads it. Search results
+                // pass no context, which defaults to the
+                // channel-list section.
                 playChannel(channels.indexOf(ch), 0,
                     contextSection = if (searchActive) null else currentGroup)
             }
@@ -2729,10 +2731,10 @@ class MainActivity : Activity() {
         // section; a reload of the SAME channel (next-server
         // failover, stall-ladder reload, player rebuild, network
         // reload) keeps the section the channel was reached
-        // through. Only the fullscreen digit context and the zap
-        // starting slot read this — the OSD number always comes
-        // from the channel list (see the readout below). Computed
-        // before currentIndex moves.
+        // through. Only the zap starting slot reads this — the
+        // OSD number always comes from the channel list (see the
+        // readout below), and digit jumps resolve there too
+        // (v2.1.17). Computed before currentIndex moves.
         if (contextSection != null) playContextSection = contextSection
         else if (index != currentIndex) playContextSection = SECTION_CHANNELS
         // Stall ladder bookkeeping (v2.1.13): a different channel or
@@ -2813,8 +2815,8 @@ class MainActivity : Activity() {
         // favourite therefore appears twice in a full cycle — its
         // Favourites slot and its channel-list slot; which slot a
         // step starts from is the section the playing channel was
-        // reached through (the same context the digit jumps use),
-        // and the slot landed on becomes the new arrival section.
+        // reached through, and the slot landed on becomes the new
+        // arrival section.
         val favs = orderedFavouriteChannels()
         val list = effectiveChannels()
         if (list.isEmpty()) return
@@ -3217,18 +3219,10 @@ class MainActivity : Activity() {
 
     private val commitDigits = Runnable { commitDigitBuffer() }
 
-    // The section a plain digit number resolves in (v2.1.16):
-    // the section on screen while the list is open, otherwise the
-    // section the playing channel was reached through. During
-    // search the digits belong to the search field, so the playing
-    // channel's section is the fallback there too.
-    private fun digitContextSection(): String =
-        if (listVisible && !searchActive) currentGroup else playContextSection
-
     // One commit path for every digit sequence, in priority order:
     //  (1) the settings code 7612 -> open Settings (never a channel jump)
     //  (2) a saved shortcut number -> its assigned channel
-    //  (3) a valid position inside the current section -> that channel
+    //  (3) a valid position in the channel list -> that channel
     //  (4) anything else -> ignored, nothing happens
     private fun commitDigitBuffer() {
         val seq = digitBuffer
@@ -3241,25 +3235,48 @@ class MainActivity : Activity() {
         val targetName = shortcuts[seq]
         if (targetName != null) {
             val idx = channels.indexOfFirst { it.name == targetName }
-            if (idx >= 0) { playChannel(idx, 0); return }
+            if (idx >= 0) { playChannel(idx, 0); showDigitJumpInList(); return }
             // channel no longer in the list: shortcut is inactive, fall
             // through to the plain position jump below
         }
         val n = seq.toIntOrNull()
-        // A plain number is a position WITHIN THE CURRENT SECTION
-        // (v2.1.16) — a Favourites position while in Favourites,
-        // a channel-list position otherwise; out of range for that
-        // section is ignored, exactly as before. The jump carries
-        // its section, so a following digit press stays in it.
-        // Deliberate consequence of the one-canonical-readout
-        // rule: typing a Favourites position lands on that
-        // favourite, but the OSD still reports its channel-list
-        // number + ★, not the number typed.
-        val ctxSection = digitContextSection()
-        val ctxChannels = channelsInGroup(ctxSection)
-        if (n != null && n in 1..ctxChannels.size) {
-            playChannel(channels.indexOf(ctxChannels[n - 1]), 0, contextSection = ctxSection)
+        // A plain number is a position in the ONE channel list
+        // (v2.1.17) — always, unconditionally: whatever section is
+        // on screen and however the playing channel was reached
+        // make no difference, and a favourite target is reached by
+        // its channel-list number like any other channel.
+        // Favourites owns NO numbers — it is a display/picking
+        // section only, and since v2.1.17 its rows show this same
+        // channel-list number (see the adapter), so the typed
+        // number, both sections' row numbers, the search numbers
+        // and the readout number are one and the same. (v2.1.16
+        // resolved the number inside the current section instead,
+        // which killed every number larger than the favourites
+        // count from the app's Favourites start — type 42 did
+        // nothing.) Out of range for the channel list is ignored,
+        // exactly as before. The jump carries the channel-list
+        // section as its arrival context — that record now feeds
+        // ONLY the zap starting slot; digits never read it.
+        val allChannels = channelsInGroup(SECTION_CHANNELS)
+        if (n != null && n in 1..allChannels.size) {
+            playChannel(channels.indexOf(allChannels[n - 1]), 0,
+                contextSection = SECTION_CHANNELS)
+            showDigitJumpInList()
         }
+    }
+
+    // A digit jump that fires while the list is open (digits typed
+    // fullscreen, then the list opened before the 2 s window
+    // expired): the view follows the number — it switches to the
+    // All Channels section with the jumped-to channel's row
+    // selected and focused, because that is the list the number
+    // belongs to (v2.1.17). Fullscreen jumps never see this.
+    private fun showDigitJumpInList() {
+        if (!listVisible) return
+        resetSearch()
+        currentGroup = SECTION_CHANNELS
+        refreshGroup(selectCurrent = true)
+        focusListRow()
     }
 
     private fun cancelDigitBuffer() {
