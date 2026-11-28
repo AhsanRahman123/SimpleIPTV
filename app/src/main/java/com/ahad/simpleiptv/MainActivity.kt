@@ -28,6 +28,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
@@ -85,6 +86,15 @@ class MainActivity : Activity() {
     private var listVisible = false
     private var currentGroup = "Favourites"
     private var groupChannels: List<Channel> = emptyList()
+
+    // Channel search (v2.1.7): a search state inside the list panel. While
+    // it is active, groupChannels holds the cross-category name matches
+    // instead of one category's channels; currentGroup is left untouched,
+    // so leaving search returns to the category that was showing before.
+    private var searchActive = false
+    private var searchQuery = ""
+    private lateinit var searchBar: LinearLayout
+    private lateinit var searchField: EditText
 
     private val handler = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("iptv2", Context.MODE_PRIVATE) }
@@ -260,6 +270,30 @@ class MainActivity : Activity() {
         }
     }
 
+    // 🔍 header button (v2.1.7): same look/behaviour as the ◀ ▶ nav
+    // buttons — tappable on phones, remote-focusable + OK-activatable
+    // on TV. Opens the search state in the list panel.
+    private fun searchButton(): View {
+        val bg = android.graphics.drawable.StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused),
+                ColorDrawable(Color.parseColor("#42A5F5")))
+            addState(intArrayOf(android.R.attr.state_pressed),
+                ColorDrawable(Color.parseColor("#42A5F5")))
+            addState(intArrayOf(), ColorDrawable(Color.parseColor("#2A3646")))
+        }
+        return TextView(this).apply {
+            text = "🔍"
+            setTextColor(Color.WHITE)
+            textSize = 24f
+            gravity = Gravity.CENTER
+            background = bg
+            isFocusable = true
+            isClickable = true
+            contentDescription = "Search channels"
+            setOnClickListener { openSearch() }
+        }
+    }
+
     private fun buildUi() {
         val root = FrameLayout(this)
         root.setBackgroundColor(Color.BLACK)
@@ -356,11 +390,107 @@ class MainActivity : Activity() {
         headerRow.addView(groupTitle, LinearLayout.LayoutParams(
             0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         headerRow.addView(navButton("▶", 1), LinearLayout.LayoutParams(dp(72), dp(64)))
+        headerRow.addView(searchButton(), LinearLayout.LayoutParams(dp(64), dp(64)).apply {
+            leftMargin = dp(8)
+        })
         panel.addView(headerRow, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(6) })
+
+        // Search bar (v2.1.7): hidden until the 🔍 header button is used.
+        // Typing filters channels by name across ALL categories into the
+        // same list below (OK plays, hold OK toggles favourite — unchanged
+        // handlers, they just read groupChannels). Back closes search and
+        // returns to the category that was showing before.
+        searchBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(0, dp(2), 0, dp(8))
+        }
+        searchField = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            setSingleLine(true)
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#8A94A6"))
+            hint = "Type a channel name…"
+            textSize = 22f
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1B2531"))
+                setStroke(dp(1), Color.parseColor("#3A4A5F"))
+                cornerRadius = dp(8).toFloat()
+            }
+            // Never trap remote focus inside the text field (same escape
+            // pattern as the number-pad field): arrows at the text edges,
+            // and Up/Down, hand focus to the neighbouring control — Down
+            // lands in the results list.
+            setOnKeyListener { v, keyCode, event ->
+                if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
+                val dir = when (keyCode) {
+                    KeyEvent.KEYCODE_DPAD_LEFT ->
+                        if (selectionStart == 0) View.FOCUS_LEFT
+                        else return@setOnKeyListener false
+                    KeyEvent.KEYCODE_DPAD_RIGHT ->
+                        if (selectionEnd == (text?.length ?: 0)) View.FOCUS_RIGHT
+                        else return@setOnKeyListener false
+                    KeyEvent.KEYCODE_DPAD_UP -> View.FOCUS_UP
+                    KeyEvent.KEYCODE_DPAD_DOWN -> View.FOCUS_DOWN
+                    else -> return@setOnKeyListener false
+                }
+                val next = v.focusSearch(dir)
+                if (next != null && next !== v) {
+                    next.requestFocus()
+                    true
+                } else false
+            }
+            // Keyboard Done = finished typing: drop into the results list.
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_DONE) {
+                    hideKeyboard()
+                    focusListRow()
+                    true
+                } else false
+            }
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    if (searchActive) {
+                        searchQuery = s?.toString()?.trim() ?: ""
+                        refreshSearchResults()
+                    }
+                }
+            })
+        }
+        searchBar.addView(searchField, LinearLayout.LayoutParams(
+            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        val searchClose = TextView(this).apply {
+            text = "✕"
+            setTextColor(Color.WHITE)
+            textSize = 22f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            background = android.graphics.drawable.StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_focused),
+                    ColorDrawable(Color.parseColor("#42A5F5")))
+                addState(intArrayOf(android.R.attr.state_pressed),
+                    ColorDrawable(Color.parseColor("#42A5F5")))
+                addState(intArrayOf(), ColorDrawable(Color.parseColor("#2A3646")))
+            }
+            isFocusable = true
+            isClickable = true
+            contentDescription = "Close search"
+            setOnClickListener { closeSearch() }
+        }
+        searchBar.addView(searchClose, LinearLayout.LayoutParams(dp(56), dp(52)).apply {
+            leftMargin = dp(8)
+        })
+        panel.addView(searchBar)
+
         val hint = TextView(this).apply {
-            text = "Tap ◀ ▶ or use Left / Right = change group • Hold OK = favourite ★"
+            text = "◀ ▶ = group • Hold OK = favourite ★ • Coloured button = Favourites • 🔍 = search"
             setTextColor(Color.parseColor("#8A94A6"))
             textSize = 16f
             setPadding(dp(6), 0, 0, dp(8))
@@ -613,7 +743,10 @@ class MainActivity : Activity() {
 
     private fun showChannelPicker(row: ShortcutRow) {
         // A channel assigned in ANOTHER row is not offered here at all, so
-        // the same channel can never be picked twice.
+        // the same channel can never be picked twice. The search field at
+        // the top filters THIS SAME available list, so the exclusion holds
+        // in search results too; picking from filtered results assigns
+        // exactly like picking from the unfiltered list.
         val usedByOthers = editRows.filter { it !== row }
             .mapNotNull { it.channelName }.toSet()
         val available = channels.map { it.name }
@@ -622,16 +755,113 @@ class MainActivity : Activity() {
             settingsStatus.text = "No channels left to assign."
             return
         }
-        AlertDialog.Builder(this)
-            .setTitle("Choose channel")
-            .setItems(available.toTypedArray()) { d, which ->
-                row.channelName = available[which]
+        var dlg: AlertDialog? = null
+        val nameAdapter = ArrayAdapter(this, android.R.layout.simple_list_item_1,
+            available.toMutableList())
+        val pickList = ListView(this).apply {
+            adapter = nameAdapter
+            setOnItemClickListener { _, _, pos, _ ->
+                val name = nameAdapter.getItem(pos) ?: return@setOnItemClickListener
+                row.channelName = name
                 settingsStatus.text = ""
+                dlg?.dismiss()
                 rebuildSettingsRows()
-                d.dismiss()
             }
+        }
+        val noMatch = TextView(this).apply {
+            text = "No channel matches."
+            setTextColor(Color.parseColor("#8A94A6"))
+            textSize = 18f
+            gravity = Gravity.CENTER
+            setPadding(0, dp(10), 0, dp(4))
+            visibility = View.GONE
+        }
+        val field = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_TEXT
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            setSingleLine(true)
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#8A94A6"))
+            hint = "Type to search channels…"
+            textSize = 20f
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#1B2531"))
+                setStroke(dp(1), Color.parseColor("#3A4A5F"))
+                cornerRadius = dp(8).toFloat()
+            }
+            // Same D-pad escape as the number-pad field: arrows at the
+            // text edges (and Up/Down) hand focus to the list below, so
+            // the field never traps the remote.
+            setOnKeyListener { v, keyCode, event ->
+                if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
+                val dir = when (keyCode) {
+                    KeyEvent.KEYCODE_DPAD_LEFT ->
+                        if (selectionStart == 0) View.FOCUS_LEFT
+                        else return@setOnKeyListener false
+                    KeyEvent.KEYCODE_DPAD_RIGHT ->
+                        if (selectionEnd == (text?.length ?: 0)) View.FOCUS_RIGHT
+                        else return@setOnKeyListener false
+                    KeyEvent.KEYCODE_DPAD_UP -> View.FOCUS_UP
+                    KeyEvent.KEYCODE_DPAD_DOWN -> View.FOCUS_DOWN
+                    else -> return@setOnKeyListener false
+                }
+                val next = v.focusSearch(dir)
+                if (next != null && next !== v) {
+                    next.requestFocus()
+                    true
+                } else false
+            }
+            // Keyboard Done = finished typing: drop into the results.
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_DONE) {
+                    pickList.requestFocus()
+                    true
+                } else false
+            }
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    val q = s?.toString()?.trim() ?: ""
+                    val filtered = if (q.isEmpty()) available
+                        else available.filter { it.contains(q, ignoreCase = true) }
+                    nameAdapter.clear()
+                    nameAdapter.addAll(filtered)
+                    nameAdapter.notifyDataSetChanged()
+                    noMatch.visibility = if (filtered.isEmpty()) View.VISIBLE else View.GONE
+                    if (filtered.isNotEmpty()) pickList.setSelection(0)
+                }
+            })
+        }
+        // List height from the real screen height (same idea as the
+        // number pad's fit fix), so the dialog never overflows the screen.
+        val listH = (resources.displayMetrics.heightPixels - dp(300))
+            .coerceIn(dp(160), dp(380))
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            addView(field, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            addView(noMatch, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            addView(pickList, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, listH).apply { topMargin = dp(8) })
+        }
+        dlg = AlertDialog.Builder(this)
+            .setTitle("Choose channel")
+            .setView(box)
             .setNegativeButton("Cancel", null)
-            .show()
+            .create()
+        dlg.show()
+        // If the phone keyboard opens, the dialog resizes instead of
+        // being covered (same as the number pad).
+        dlg.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        // Start in the search field: typing is the point of this picker.
+        // On TV the on-screen keyboard opens for it; Down moves to the list.
+        field.requestFocus()
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.showSoftInput(field, InputMethodManager.SHOW_IMPLICIT)
     }
 
     private fun saveSettings() {
@@ -865,6 +1095,7 @@ class MainActivity : Activity() {
     }
 
     private fun hideList() {
+        if (searchActive) resetSearch()
         listVisible = false
         panel.visibility = View.GONE
         playerView.requestFocus()
@@ -888,6 +1119,9 @@ class MainActivity : Activity() {
     }
 
     private fun switchGroup(delta: Int) {
+        // Switching category leaves search mode: the search bar closes
+        // and the switch lands on the target category's own list.
+        if (searchActive) resetSearch()
         val groups = availableGroups()
         if (groups.isEmpty()) return
         var i = groups.indexOf(currentGroup)
@@ -919,8 +1153,97 @@ class MainActivity : Activity() {
     private fun toggleFavourite(ch: Channel) {
         if (favourites.contains(ch.name)) favourites.remove(ch.name) else favourites.add(ch.name)
         prefs.edit().putStringSet("favs", favourites).apply()
-        refreshGroup(selectCurrent = false)
+        // In search mode the results stay on screen (only the ★ changes);
+        // otherwise the current category list is refreshed as before.
+        if (searchActive) refreshSearchResults(keepSelection = true)
+        else refreshGroup(selectCurrent = false)
         showOsd(if (favourites.contains(ch.name)) "★ Added to Favourites: ${ch.name}" else "Removed from Favourites: ${ch.name}")
+    }
+
+    // Colour-button target (v2.1.7): land on the Favourites section with
+    // focus in the list — opening the list there if it was closed, or
+    // switching to it if another category (or search) was showing. If
+    // Favourites is empty the list still opens there; its title already
+    // explains how to add channels.
+    private fun goToFavourites() {
+        if (channels.isEmpty()) return
+        if (searchActive) resetSearch()
+        if (!listVisible) {
+            listVisible = true
+            currentGroup = "Favourites"
+            refreshGroup(selectCurrent = true)
+            panel.visibility = View.VISIBLE
+            focusListRow()
+        } else if (currentGroup != "Favourites") {
+            currentGroup = "Favourites"
+            refreshGroup(selectCurrent = true)
+            focusListRow()
+        } else {
+            // Already browsing Favourites: just put focus back in the list.
+            focusListRow()
+        }
+    }
+
+    // ---------- Search (v2.1.7) ----------
+
+    private fun hideKeyboard() {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.hideSoftInputFromWindow(searchField.windowToken, 0)
+    }
+
+    private fun openSearch() {
+        if (channels.isEmpty()) return
+        searchActive = true
+        searchQuery = ""
+        searchBar.visibility = View.VISIBLE
+        // Clearing the field fires the watcher, which fills the results;
+        // refresh explicitly too in case the field was already empty.
+        searchField.setText("")
+        refreshSearchResults()
+        // The on-screen keyboard must not cover the results list.
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        searchField.requestFocus()
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.showSoftInput(searchField, InputMethodManager.SHOW_IMPLICIT)
+    }
+
+    // Silent state reset (no list refresh): used when the list is closed
+    // or a category/colour jump is about to refresh the list itself.
+    private fun resetSearch() {
+        searchActive = false
+        searchQuery = ""
+        hideKeyboard()
+        searchBar.visibility = View.GONE
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_UNSPECIFIED)
+    }
+
+    // Back / ✕ from search: return to the category that was showing
+    // before the search, with focus back in its list.
+    private fun closeSearch() {
+        if (!searchActive) return
+        resetSearch()
+        refreshGroup(selectCurrent = true)
+        focusListRow()
+    }
+
+    private fun refreshSearchResults(keepSelection: Boolean = false) {
+        val q = searchQuery
+        val results = if (q.isEmpty()) channels.toList()
+            else channels.filter { it.name.contains(q, ignoreCase = true) }
+        val prevPos = listView.selectedItemPosition
+        groupChannels = results
+        groupTitle.text = when {
+            results.isEmpty() -> "Search — nothing found"
+            q.isEmpty() -> "Search — all channels"
+            else -> "Search: $q"
+        }
+        adapter.clear()
+        adapter.addAll(results)
+        adapter.notifyDataSetChanged()
+        if (results.isNotEmpty()) {
+            val pos = if (keepSelection && prevPos in results.indices) prevPos else 0
+            listView.setSelection(pos)
+        }
     }
 
     // ---------- Playback ----------
@@ -1134,11 +1457,31 @@ class MainActivity : Activity() {
             }
             return super.dispatchKeyEvent(event)
         }
+        // Colour buttons (v2.1.7): red / green / yellow / blue ALL jump
+        // straight to the Favourites section — the remote's least-used
+        // buttons become one big, easy target. Settings above returns
+        // early, and a showing dialog receives its own keys, so neither
+        // is ever hijacked. While a digit jump is being typed the colour
+        // keys are ignored, so they can't disturb the digit entry.
+        if (event.keyCode == KeyEvent.KEYCODE_PROG_RED ||
+            event.keyCode == KeyEvent.KEYCODE_PROG_GREEN ||
+            event.keyCode == KeyEvent.KEYCODE_PROG_YELLOW ||
+            event.keyCode == KeyEvent.KEYCODE_PROG_BLUE) {
+            if (down && event.repeatCount == 0 && digitBuffer.isEmpty()) goToFavourites()
+            return true
+        }
         if (listVisible) {
             when (event.keyCode) {
                 KeyEvent.KEYCODE_DPAD_LEFT -> { if (down) switchGroup(-1); return true }
                 KeyEvent.KEYCODE_DPAD_RIGHT -> { if (down) switchGroup(1); return true }
-                KeyEvent.KEYCODE_BACK -> { if (down) hideList(); return true }
+                KeyEvent.KEYCODE_BACK -> {
+                    if (down) {
+                        // Back in search returns to the previous category
+                        // list; only a second Back closes the list itself.
+                        if (searchActive) closeSearch() else hideList()
+                    }
+                    return true
+                }
             }
             return super.dispatchKeyEvent(event)
         }
@@ -1255,7 +1598,10 @@ class MainActivity : Activity() {
                         channels = parsed
                         val ni = if (curName != null) channels.indexOfFirst { it.name == curName } else -1
                         if (ni >= 0) currentIndex = ni
-                        if (listVisible) refreshGroup(selectCurrent = true)
+                        if (listVisible) {
+                            if (searchActive) refreshSearchResults()
+                            else refreshGroup(selectCurrent = true)
+                        }
                     }
                 }
             } catch (e: Exception) { /* keep local list silently */ }
