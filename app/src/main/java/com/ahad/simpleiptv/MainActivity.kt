@@ -2,7 +2,10 @@ package com.ahad.simpleiptv
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.UiModeManager
 import android.content.Context
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
@@ -164,18 +167,47 @@ class MainActivity : Activity() {
 
     // ---------- Player setup ----------
 
-    // Some cheap TV/phone hardware video decoders corrupt certain streams
-    // (the picture turns green or breaks into glitch bands while the sound
-    // stays fine). Prefer a SOFTWARE video decoder whenever the device has
-    // one, and keep decoder fallback on so a failing decoder is swapped for
-    // the next one instead of showing a broken picture.
+    // Decoder choice is DEVICE-AWARE (v2.1.6):
+    //
+    // PHONE — some cheap phone hardware video decoders corrupt certain
+    // streams (the picture turns green or breaks into glitch bands while
+    // the sound stays fine; one interlaced MPEG-2 channel showed a blank
+    // picture). Phones have strong CPUs, so prefer a SOFTWARE video
+    // decoder whenever the device has one. This is field-proven on the
+    // phone since v2.1 — do not change it.
+    //
+    // TV — a TV box's CPU is far too weak to software-decode these streams
+    // at full rate, so the phone rule made EVERY channel lag/stutter on
+    // the TV (v2.1.5 field test). On a TV, keep the platform's default
+    // decoder order, which puts the HARDWARE decoder first.
+    //
+    // On BOTH, decoder fallback stays ON (setEnableDecoderFallback), so if
+    // the first-choice decoder fails on a stream — e.g. a TV chip that
+    // cannot handle an interlaced MPEG-2 channel — the player retries with
+    // the next decoder in the list (software included) instead of showing
+    // a broken/blank picture. No manual step, no error dialog.
     private fun isSoftwareDecoder(name: String): Boolean {
         val n = name.lowercase()
         return n.startsWith("omx.google.") || n.startsWith("c2.android.") ||
             n.contains("software") || n.contains(".sw.") || n.endsWith(".sw")
     }
 
+    // TV detection: the leanback system feature, or UiModeManager reporting
+    // a television UI mode. Either one is enough.
+    private val isTvDevice: Boolean by lazy {
+        val hasLeanback = try {
+            packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+        } catch (e: Exception) { false }
+        val uiModeTv = try {
+            val um = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+            um?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+        } catch (e: Exception) { false }
+        hasLeanback || uiModeTv
+    }
+
     private fun buildRenderersFactory(): DefaultRenderersFactory {
+        // TV: hardware first (default platform order). Phone: software first.
+        val preferSoftware = !isTvDevice
         val selector = object : MediaCodecSelector {
             override fun getDecoderInfos(
                 mimeType: String,
@@ -185,6 +217,7 @@ class MainActivity : Activity() {
                 val infos = MediaCodecSelector.DEFAULT.getDecoderInfos(
                     mimeType, requiresSecureDecoder, requiresTunnelingDecoder)
                 if (!MimeTypes.isVideo(mimeType)) return infos
+                if (!preferSoftware) return infos
                 if (infos.none { isSoftwareDecoder(it.name) }) return infos
                 return infos.sortedWith(
                     compareBy { if (isSoftwareDecoder(it.name)) 0 else 1 })
@@ -860,8 +893,27 @@ class MainActivity : Activity() {
         var i = groups.indexOf(currentGroup)
         if (i < 0) i = 0
         currentGroup = groups[(i + delta + groups.size) % groups.size]
-        refreshGroup(selectCurrent = false)
-        listView.setSelection(0)
+        // Select the playing channel's row when it is in the new category,
+        // else the first row — then MOVE FOCUS INTO THE LIST (v2.1.6 fix).
+        // Before this, focus stayed on the ◀ ▶ header arrows after a
+        // category switch, so OK kept hitting the arrows and the viewer
+        // could not get into the new category's channels.
+        refreshGroup(selectCurrent = true)
+        focusListRow()
+    }
+
+    // Put D-pad focus on the channel list, on its currently selected row,
+    // so OK immediately plays the focused channel. Posted so it runs after
+    // the list has been re-filled/laid out for the new category. On touch
+    // phones this is a no-op in practice (no visible focus in touch mode);
+    // it only matters for remote/mouse-keyboard navigation on TV.
+    private fun focusListRow() {
+        listView.post {
+            if (!listVisible || settingsVisible) return@post
+            val pos = listView.selectedItemPosition
+            listView.requestFocus()
+            listView.setSelection(if (pos >= 0) pos else 0)
+        }
     }
 
     private fun toggleFavourite(ch: Channel) {
