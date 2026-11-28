@@ -15,6 +15,7 @@ import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -22,6 +23,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.text.format.DateFormat
 import android.text.Editable
 import android.text.InputFilter
 import android.text.InputType
@@ -60,6 +62,8 @@ import androidx.media3.ui.PlayerView
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Date
+import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 import org.json.JSONArray
 import org.json.JSONObject
@@ -87,6 +91,18 @@ class MainActivity : Activity() {
         const val STALL_LOAD_GRACE_MS = 15000L
         const val STALL_RECOVERY_WINDOW_MS = 10000L
         const val STALL_PROGRESS_RESET_MS = 15000L
+        // v2.1.14: when the ladder itself reloads/rebuilds the stream
+        // (playChannel with keepStallLadder), the load grace is this
+        // short — the stream already had its full chance; a still-dead
+        // stream must escalate in seconds, not sit out another full
+        // 15 s grace + 20 s buffering clock per ladder step.
+        const val STALL_RECOVERY_GRACE_MS = 5000L
+        // Playback log (v2.1.14): a persistent ring of the last
+        // LOG_MAX_ENTRIES playback events, kept in the app's private
+        // files dir so it survives process death and a TV restart.
+        const val LOG_FILE_NAME = "playback_log.txt"
+        const val LOG_EXPORT_NAME = "PrantoTV-Log.txt"
+        const val LOG_MAX_ENTRIES = 300
         // Backup & Restore (v2.1.12): one small JSON file in the public
         // Downloads folder carries everything that makes a device
         // "his" — favourites, their custom order, digit shortcuts and
@@ -178,6 +194,20 @@ class MainActivity : Activity() {
     private var stallLadderStep = 0
     private var stallRecoveryAt = 0L
 
+    // Playback log state (v2.1.14): an in-memory ring mirrored to a
+    // private file after every event, so the tail of the log survives
+    // process death and a TV power-cycle. userPaused above stays
+    // memory-only and always initialises false at process start —
+    // deliberate-pause state is never persisted (verified v2.1.14:
+    // no prefs write of it exists anywhere in the app).
+    private val processStartMs = System.currentTimeMillis()
+    private val logLines = ArrayDeque<String>()
+    private val logExecutor = Executors.newSingleThreadExecutor()
+    @Volatile private var logFileLoaded = false
+    private var lastHeartbeatSig = ""
+    private var heartbeatRepeats = 0
+    private var lastResumeOutcome = ""
+
     private var digitBuffer = ""
     private var networkDown = false
 
@@ -216,12 +246,29 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
 
+        // Playback log (v2.1.14): the first two entries of every run.
+        // The audio-focus fact is code-proven (see the v2.1.14 diff
+        // audit): neither this build nor the known-good v2.1.6 ever
+        // calls setAudioAttributes / setHandleAudioFocus or touches
+        // AudioManager, so Media3 cannot pause this player for audio
+        // focus — if a PWR entry ever shows AUDIO_FOCUS_LOSS anyway,
+        // that fact itself is the clue.
+        plog("START", "app start — " +
+            (if (savedInstanceState == null) "COLD process start" else "warm recreate") +
+            " — Pranto TV 2.1.14 (vc19)")
+        plog("AUDIO", "this app never requests or handles audio focus " +
+            "(ExoPlayer default) — the player cannot pause itself for audio focus")
+
         favourites = (prefs.getStringSet("favs", emptySet()) ?: emptySet()).toMutableSet()
         loadShortcuts()
         loadFavOrder()
         loadCatOrder()
 
         channels = loadBestLocalList()
+        // One-line dump of the persisted state this run actually
+        // consumed (keys + sizes only), so an exported log shows
+        // exactly what a post-restart run loaded vs a fresh install.
+        plog("STATE", persistedStateDump())
         buildUi()
 
         player = createPlayer()
@@ -242,14 +289,22 @@ class MainActivity : Activity() {
     // player instance it creates.
     private val playerListener = object : Player.Listener {
         override fun onPlayerError(error: PlaybackException) {
+            plog("ERROR", "code=${error.errorCode} (${playbackErrorName(error.errorCode)}) " +
+                "msg=${error.message ?: "-"} cause=${error.cause?.message ?: "-"}")
             onStreamFailed()
         }
         override fun onRenderedFirstFrame() {
             firstFrameDone = true
             hideMessage()
             spinner.visibility = View.GONE
+            val vf = player?.videoFormat
+            val af = player?.audioFormat
+            plog("FRAME", "first frame — video=" +
+                (if (vf != null) "${vf.sampleMimeType} ${vf.width}x${vf.height}" else "?") +
+                " audio=" + (af?.sampleMimeType ?: "?"))
         }
         override fun onPlaybackStateChanged(state: Int) {
+            plog("PSTATE", playbackStateName(state))
             if (state == Player.STATE_READY) {
                 firstFrameDone = true
                 spinner.visibility = View.GONE
@@ -259,6 +314,14 @@ class MainActivity : Activity() {
             }
         }
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            // v2.1.14: log EVERY change with its Media3 reason,
+            // decoded. This is the single most decisive line in the
+            // log: it names WHO dropped playWhenReady (user request,
+            // remote control, end of media item, audio focus…) the
+            // moment it happens.
+            plog("PWR", "playWhenReady=$playWhenReady reason=${pwrReasonName(reason)} ($reason)" +
+                (if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS)
+                    " — UNEXPECTED: this app does not handle audio focus" else ""))
             // v2.1.10: the instant anything that is NOT the viewer
             // clears playWhenReady, undo it (posted, so the change
             // settles first). This is the airtight form of the v2.1.9
@@ -279,6 +342,161 @@ class MainActivity : Activity() {
     private fun createPlayer(): ExoPlayer {
         return ExoPlayer.Builder(this, buildRenderersFactory()).build().also { p ->
             p.addListener(playerListener)
+        }
+    }
+
+    // ---------- Playback log (v2.1.14) ----------
+    // Evidence first. Three blind fix rounds (v2.1.10, v2.1.11-era,
+    // v2.1.13) did not cure the field freeze — plays a few seconds,
+    // then a TOTAL pause, on EVERY channel, repeatable by simply
+    // re-selecting the channel, appearing only after a TV restart
+    // (a fresh install plays fine). So this build records what the
+    // player, the lifecycle, the network, the keys and the stall
+    // watchdog actually do, into a ring of the last LOG_MAX_ENTRIES
+    // events mirrored to a private file (playback_log.txt) after
+    // every event — the tail survives process death and a TV
+    // power-cycle, and Settings → "📋 Playback log" can show it and
+    // save it to Downloads as PrantoTV-Log.txt. One freeze with this
+    // log names its mechanism. Every logging call is wrapped so a
+    // logging failure can never touch playback.
+    private fun plog(tag: String, msg: String) {
+        try {
+            val now = System.currentTimeMillis()
+            val line = "[" + DateFormat.format("HH:mm:ss.SSS", Date(now)) +
+                " +${(now - processStartMs) / 1000}s] $tag $msg"
+            synchronized(logLines) {
+                ensureLogLoadedLocked()
+                logLines.addLast(line)
+                while (logLines.size > LOG_MAX_ENTRIES) logLines.removeFirst()
+            }
+            flushLogAsync()
+        } catch (t: Throwable) { /* logging must never crash playback */ }
+    }
+
+    // First use in a process: pull the previous run's tail in, so
+    // the file (and the viewer) shows the run that froze, not just
+    // the run that exported it.
+    private fun ensureLogLoadedLocked() {
+        if (logFileLoaded) return
+        logFileLoaded = true
+        try {
+            val f = File(filesDir, LOG_FILE_NAME)
+            if (f.exists()) {
+                f.readLines().takeLast(LOG_MAX_ENTRIES).forEach { logLines.addLast(it) }
+            }
+        } catch (t: Throwable) { }
+    }
+
+    private fun flushLogAsync() {
+        try {
+            val snapshot = synchronized(logLines) { ArrayList(logLines) }
+            logExecutor.execute {
+                try {
+                    File(filesDir, LOG_FILE_NAME)
+                        .writeText(snapshot.joinToString("\n") + "\n")
+                } catch (t: Throwable) { }
+            }
+        } catch (t: Throwable) { }
+    }
+
+    private fun playbackLogText(): String = try {
+        synchronized(logLines) {
+            ensureLogLoadedLocked()
+            logLines.joinToString("\n")
+        }
+    } catch (t: Throwable) { "" }
+
+    private fun playbackStateName(state: Int): String = when (state) {
+        Player.STATE_IDLE -> "IDLE"
+        Player.STATE_BUFFERING -> "BUFFERING"
+        Player.STATE_READY -> "READY"
+        Player.STATE_ENDED -> "ENDED"
+        else -> "STATE_$state"
+    }
+
+    private fun pwrReasonName(reason: Int): String = when (reason) {
+        Player.PLAY_WHEN_READY_CHANGE_REASON_USER_REQUEST -> "USER_REQUEST"
+        Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS -> "AUDIO_FOCUS_LOSS"
+        Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY -> "AUDIO_BECOMING_NOISY"
+        Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE -> "REMOTE_CONTROL"
+        Player.PLAY_WHEN_READY_CHANGE_REASON_END_OF_MEDIA_ITEM -> "END_OF_MEDIA_ITEM"
+        Player.PLAY_WHEN_READY_CHANGE_REASON_SUPPRESSED_TOO_LONG -> "SUPPRESSED_TOO_LONG"
+        else -> "REASON_$reason"
+    }
+
+    private fun playbackErrorName(code: Int): String = when (code) {
+        PlaybackException.ERROR_CODE_UNSPECIFIED -> "UNSPECIFIED"
+        PlaybackException.ERROR_CODE_REMOTE_ERROR -> "REMOTE_ERROR"
+        PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW -> "BEHIND_LIVE_WINDOW"
+        PlaybackException.ERROR_CODE_TIMEOUT -> "TIMEOUT"
+        PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK -> "FAILED_RUNTIME_CHECK"
+        PlaybackException.ERROR_CODE_IO_UNSPECIFIED -> "IO_UNSPECIFIED"
+        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED -> "IO_NETWORK_CONNECTION_FAILED"
+        PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT -> "IO_NETWORK_CONNECTION_TIMEOUT"
+        PlaybackException.ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE -> "IO_INVALID_HTTP_CONTENT_TYPE"
+        PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> "IO_BAD_HTTP_STATUS"
+        PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND -> "IO_FILE_NOT_FOUND"
+        PlaybackException.ERROR_CODE_IO_NO_PERMISSION -> "IO_NO_PERMISSION"
+        PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED -> "IO_CLEARTEXT_NOT_PERMITTED"
+        PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE -> "IO_READ_POSITION_OUT_OF_RANGE"
+        PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED -> "PARSING_CONTAINER_MALFORMED"
+        PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED -> "PARSING_MANIFEST_MALFORMED"
+        PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED -> "PARSING_CONTAINER_UNSUPPORTED"
+        PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED -> "PARSING_MANIFEST_UNSUPPORTED"
+        PlaybackException.ERROR_CODE_DECODER_INIT_FAILED -> "DECODER_INIT_FAILED"
+        PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED -> "DECODER_QUERY_FAILED"
+        PlaybackException.ERROR_CODE_DECODING_FAILED -> "DECODING_FAILED"
+        PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED -> "AUDIO_TRACK_INIT_FAILED"
+        PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED -> "AUDIO_TRACK_WRITE_FAILED"
+        PlaybackException.ERROR_CODE_DRM_UNSPECIFIED -> "DRM_UNSPECIFIED"
+        PlaybackException.ERROR_CODE_DRM_PROVISIONING_FAILED -> "DRM_PROVISIONING_FAILED"
+        PlaybackException.ERROR_CODE_DRM_LICENSE_ACQUISITION_FAILED -> "DRM_LICENSE_ACQUISITION_FAILED"
+        PlaybackException.ERROR_CODE_DRM_DISALLOWED_OPERATION -> "DRM_DISALLOWED_OPERATION"
+        PlaybackException.ERROR_CODE_DRM_SYSTEM_ERROR -> "DRM_SYSTEM_ERROR"
+        PlaybackException.ERROR_CODE_DRM_DEVICE_REVOKED -> "DRM_DEVICE_REVOKED"
+        PlaybackException.ERROR_CODE_DRM_LICENSE_EXPIRED -> "DRM_LICENSE_EXPIRED"
+        else -> "ERROR_$code"
+    }
+
+    private fun keyName(keyCode: Int): String =
+        try { KeyEvent.keyCodeToString(keyCode) } catch (t: Throwable) { "KEY_$keyCode" }
+
+    // One line describing the persisted state this run consumed.
+    // EVERY persisted input of the app (v2.1.14 audit): the "iptv2"
+    // SharedPreferences keys favs / favOrder_v1 / shortcuts_v1 /
+    // catOrder_v1 / lastName, and the cached list file
+    // filesDir/channels.m3u. Nothing else is read at start (backups
+    // and this log are write-only at start; a backup is read only
+    // when Pranto taps Restore in Settings).
+    private fun persistedStateDump(): String {
+        val cache = File(filesDir, "channels.m3u")
+        val cacheInfo = if (cache.exists()) "${cache.length()}B" else "absent"
+        val co = catOrder.entries.joinToString(",") { "${it.key}:${it.value.size}" }
+        return "persisted state consumed: favs=${favourites.size} " +
+            "favOrder=${favOrder.size} shortcuts=${shortcuts.size} " +
+            "catOrder={$co} lastName=${prefs.getString("lastName", null) ?: "none"} " +
+            "cachedListFile=$cacheInfo channelsLoaded=${channels.size} " +
+            "userPaused=$userPaused activityStarted=$activityStarted"
+    }
+
+    // The networkDown flag gates ALL THREE recovery systems (the
+    // instant-resume net, the 5 s watchdog, the stall watchdog). If
+    // an onAvailable is ever missed, the flag would stay true for
+    // the rest of the process and silently disarm every defence —
+    // so wherever a defence is about to stand down for it, the flag
+    // is cross-checked against the system's own view first. A stale
+    // flag is cleared (and logged), never trusted.
+    private fun correctStaleNetworkFlag(where: String) {
+        if (!networkDown) return
+        val up = try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
+            caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+        } catch (t: Throwable) { false }
+        if (up) {
+            networkDown = false
+            plog("NET", "networkDown flag was STALE at $where — the system " +
+                "reports a usable network; flag cleared, defences re-armed")
         }
     }
 
@@ -654,7 +872,7 @@ class MainActivity : Activity() {
                 return true
             }
             override fun onDoubleTap(e: MotionEvent): Boolean {
-                if (!listVisible) togglePause()
+                if (!listVisible) togglePause("double-tap")
                 return true
             }
             override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
@@ -783,6 +1001,16 @@ class MainActivity : Activity() {
         val restoreBtn = settingsBtn("📥  Restore settings")
         restoreBtn.setOnClickListener { importBackup() }
         settingsPanel.addView(restoreBtn, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(10) })
+
+        // Playback log (v2.1.14): view the evidence log and save it
+        // to Downloads as PrantoTV-Log.txt (same storage route as
+        // Backup). Read-only — viewing/exporting never touches
+        // playback or settings.
+        val logBtn = settingsBtn("📋  Playback log")
+        logBtn.setOnClickListener { showPlaybackLog() }
+        settingsPanel.addView(logBtn, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(10) })
 
@@ -1031,6 +1259,99 @@ class MainActivity : Activity() {
             val dir = getExternalFilesDir(null) ?: filesDir
             File(dir, BACKUP_FILE_NAME).writeText(json, Charsets.UTF_8)
             "Downloads was not available — backup saved to the app folder: ${dir.absolutePath}"
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    // Playback log viewer (v2.1.14): a scrollable, read-only dump of
+    // the ring, newest at the bottom. "Save to Downloads" writes
+    // PrantoTV-Log.txt through the same storage route as Backup.
+    private fun showPlaybackLog() {
+        val text = playbackLogText()
+        val tv = TextView(this).apply {
+            this.text = if (text.isBlank()) "(log is empty)" else text
+            setTextColor(Color.parseColor("#E8ECF1"))
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+        val scroll = ScrollView(this).apply { addView(tv) }
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("Playback log (last $LOG_MAX_ENTRIES events)")
+            .setView(scroll)
+            .setPositiveButton("Save to Downloads") { _, _ -> exportPlaybackLog() }
+            .setNegativeButton("Close", null)
+            .create()
+        // Volume keys are never consumed in dialogs either (same
+        // rule as the channel picker): returning false lets them
+        // fall through to the system volume.
+        dlg.setOnKeyListener { _, keyCode, _ ->
+            when (keyCode) {
+                KeyEvent.KEYCODE_VOLUME_UP,
+                KeyEvent.KEYCODE_VOLUME_DOWN,
+                KeyEvent.KEYCODE_VOLUME_MUTE -> false
+                else -> false
+            }
+        }
+        dlg.show()
+        dlg.window?.setLayout(
+            (resources.displayMetrics.widthPixels * 0.92).toInt(),
+            (resources.displayMetrics.heightPixels * 0.85).toInt())
+        // Land on the newest lines.
+        scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun exportPlaybackLog() {
+        settingsStatus.text = ""
+        withStorageAccess(write = true) {
+            val text = playbackLogText()
+            thread {
+                val result = writeTextFileToDownloads(LOG_EXPORT_NAME, text, "text/plain")
+                    ?: writeTextFileToAppFolder(LOG_EXPORT_NAME, text)
+                    ?: "Log export failed — no storage was available on this device."
+                handler.post { settingsStatus.text = result }
+            }
+        }
+    }
+
+    // Generic twin of writeBackupToDownloads for the log export:
+    // API 29+ MediaStore Downloads (overwrite in place), API 21–28
+    // the legacy public Downloads file.
+    private fun writeTextFileToDownloads(name: String, text: String, mime: String): String? {
+        return try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                val collection = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+                var target: Uri? = null
+                contentResolver.query(collection, arrayOf(MediaStore.Downloads._ID),
+                    "${MediaStore.Downloads.DISPLAY_NAME} = ?", arrayOf(name),
+                    "${MediaStore.Downloads.DATE_MODIFIED} DESC")?.use { c ->
+                    if (c.moveToFirst()) target = Uri.withAppendedPath(collection, c.getString(0))
+                }
+                val uri = target ?: contentResolver.insert(collection, ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, name)
+                    put(MediaStore.Downloads.MIME_TYPE, mime)
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                }) ?: return null
+                contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                    out.write(text.toByteArray(Charsets.UTF_8))
+                } ?: return null
+            } else {
+                val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                if (!dir.exists()) dir.mkdirs()
+                File(dir, name).writeText(text, Charsets.UTF_8)
+            }
+            "Saved to Downloads ($name)"
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun writeTextFileToAppFolder(name: String, text: String): String? {
+        return try {
+            val dir = getExternalFilesDir(null) ?: filesDir
+            File(dir, name).writeText(text, Charsets.UTF_8)
+            "Downloads was not available — saved to the app folder: ${dir.absolutePath}"
         } catch (e: Exception) {
             null
         }
@@ -2322,13 +2643,22 @@ class MainActivity : Activity() {
         loadStartedAt = System.currentTimeMillis()
         firstFrameDone = false
         // Fresh stall-watchdog clocks for this load (v2.1.13).
+        // v2.1.14: a ladder-driven reload of the SAME stream
+        // (keepStallLadder) gets only the short recovery grace —
+        // the stream already had its full chance, and the old full
+        // grace + a fresh 20 s buffering clock per step stretched
+        // the ladder's worst case past a minute of frozen picture.
         stallLastPos = -1
         stallLastPosAt = loadStartedAt
         stallBufferingSince = 0L
         stallProgressSince = 0L
-        stallGraceUntil = loadStartedAt + STALL_LOAD_GRACE_MS
+        stallGraceUntil = loadStartedAt +
+            (if (keepStallLadder) STALL_RECOVERY_GRACE_MS else STALL_LOAD_GRACE_MS)
         spinner.visibility = View.VISIBLE
         val url = ch.urls[currentUrlIdx]
+        plog("LOAD", "'${ch.name}' server ${currentUrlIdx + 1}/${ch.urls.size} " +
+            "host=${try { URL(url).host ?: "?" } catch (t: Throwable) { "?" }}" +
+            (if (keepStallLadder) " (ladder reload)" else ""))
         val item = MediaItem.Builder()
             .setUri(url)
             .apply { if (url.contains("m3u", ignoreCase = true)) setMimeType(MimeTypes.APPLICATION_M3U8) }
@@ -2356,25 +2686,57 @@ class MainActivity : Activity() {
 
     // Pause like YouTube live: pause freezes the picture; resume jumps to
     // the live edge (the missed part is skipped, nothing is buffered).
-    private fun togglePause() {
+    //
+    // v2.1.14 — the deliberate-pause flag trap, disarmed. userPaused is
+    // the one flag EVERY defence (instant-resume net, both watchdogs)
+    // deliberately obeys: while it is true they all stand down by
+    // design. Before this round, the media keys PLAY, PLAY_PAUSE and
+    // PAUSE all funnelled into a single toggle — so a spurious
+    // MEDIA_PLAY arriving on its own (a TV/CEC "play" echo a few
+    // seconds after start is a real behaviour on some sets) PAUSED a
+    // playing channel and set the flag, producing a total freeze no
+    // defence would ever touch, on every channel, repeatable at every
+    // play start — the exact field pattern. The keys are now split by
+    // meaning: PLAY can only resume, PAUSE can only pause, PLAY_PAUSE
+    // keeps toggling (it is the one key whose meaning IS toggle), and
+    // every entry is logged with its source.
+    private fun togglePause(source: String) {
+        if (userPaused) resumeFromPause(source) else pausePlayback(source)
+    }
+
+    private fun pausePlayback(source: String) {
         val p = player ?: return
         if (userPaused) {
-            userPaused = false
-            pauseView.visibility = View.GONE
-            spinner.visibility = View.VISIBLE
-            try { p.seekToDefaultPosition() } catch (e: Exception) { }
-            p.playWhenReady = true
-            showOsd("▶  Live")
-        } else {
-            userPaused = true
-            p.playWhenReady = false
-            spinner.visibility = View.GONE
-            pauseView.visibility = View.VISIBLE
+            plog("PAUSE", "pause via $source ignored — already paused")
+            return
         }
+        userPaused = true
+        p.playWhenReady = false
+        spinner.visibility = View.GONE
+        pauseView.visibility = View.VISIBLE
+        plog("PAUSE", "deliberate pause via $source — every auto-resume " +
+            "defence stands down while userPaused=true, by design")
+    }
+
+    private fun resumeFromPause(source: String) {
+        val p = player ?: return
+        if (!userPaused) {
+            plog("PAUSE", "resume via $source ignored — not paused")
+            return
+        }
+        userPaused = false
+        pauseView.visibility = View.GONE
+        spinner.visibility = View.VISIBLE
+        try { p.seekToDefaultPosition() } catch (e: Exception) { }
+        p.playWhenReady = true
+        showOsd("▶  Live")
+        plog("PAUSE", "resumed via $source")
     }
 
     private fun onStreamFailed() {
         val ch = channels.getOrNull(currentIndex) ?: return
+        plog("FAILOVER", "'${ch.name}' server ${currentUrlIdx + 1}/${ch.urls.size} failed — " +
+            if (currentUrlIdx + 1 < ch.urls.size) "trying the next server" else "moving to the next channel")
         if (currentUrlIdx + 1 < ch.urls.size) {
             playChannel(currentIndex, currentUrlIdx + 1)
         } else {
@@ -2424,7 +2786,7 @@ class MainActivity : Activity() {
                         // dies again looped on the same URL forever
                         // without ever escalating.
                     }
-                } catch (e: Exception) { /* watchdog must never crash the app */ }
+                } catch (t: Throwable) { /* watchdog must never crash the app (Throwable since v2.1.14 — see the stall watchdog) */ }
                 handler.postDelayed(this, 5000)
             }
         }, 5000)
@@ -2457,24 +2819,62 @@ class MainActivity : Activity() {
     private fun startStallWatchdog() {
         handler.postDelayed(object : Runnable {
             override fun run() {
-                try { stallTick() } catch (e: Exception) { /* watchdog must never crash the app */ }
+                // Throwable, not Exception (v2.1.14): an Error here
+                // (e.g. a NoSuchMethodError on old firmware) would
+                // otherwise kill the sampler chain SILENTLY — the
+                // runnable would never re-post and no defence would
+                // run again for the rest of the process.
+                try { stallTick() } catch (t: Throwable) { /* watchdog must never crash the app */ }
                 handler.postDelayed(this, STALL_SAMPLE_MS)
             }
         }, STALL_SAMPLE_MS)
     }
 
+    // Watchdog heartbeat (v2.1.14): proves the sampler was ALIVE at
+    // the moment of a freeze and states its guard values + verdict.
+    // Written on every evaluation while playback is progressing and
+    // whenever the verdict changes; an unchanged non-progress
+    // verdict repeats only every 10th evaluation (~20 s), so a long
+    // freeze cannot push the freeze's own first seconds out of the
+    // ring.
+    private fun stallHeartbeat(verdict: String, p: ExoPlayer, advanced: Boolean) {
+        val sig = "$verdict|${p.playbackState}|${p.playWhenReady}|" +
+            "$userPaused|$activityStarted|$networkDown|$stallLadderStep"
+        if (advanced || sig != lastHeartbeatSig || heartbeatRepeats >= 9) {
+            lastHeartbeatSig = sig
+            heartbeatRepeats = 0
+            plog("WATCH", "eval verdict=$verdict state=${playbackStateName(p.playbackState)} " +
+                "pwr=${p.playWhenReady} pos=${p.currentPosition} userPaused=$userPaused " +
+                "activityStarted=$activityStarted networkDown=$networkDown ladder=$stallLadderStep")
+        } else {
+            heartbeatRepeats++
+        }
+    }
+
     private fun stallTick() {
         val p = player ?: return
         val now = System.currentTimeMillis()
+        // v2.1.14: a stale networkDown must not silently disarm the
+        // watchdog for the rest of the process.
+        correctStaleNetworkFlag("stall-watchdog")
         // Excluded states: just keep the timers fresh, so returning
-        // to playback never fires instantly.
+        // to playback never fires instantly. The blocking guard is
+        // named in the heartbeat (v2.1.14) — a stall the watchdog can
+        // see but must not touch now says WHY, out loud, in the log.
         if (!activityStarted || userPaused || networkDown || p.currentMediaItem == null) {
             stallLastPosAt = now
             stallBufferingSince = 0L
             stallProgressSince = 0L
+            stallHeartbeat(when {
+                p.currentMediaItem == null -> "NO-ITEM"
+                !activityStarted -> "BLOCKED-activityStarted"
+                userPaused -> "BLOCKED-userPaused"
+                else -> "BLOCKED-networkDown"
+            }, p, advanced = false)
             return
         }
         val state = p.playbackState
+        var advanced = false
         // Progress tracking. The ladder is forgiven only after
         // SUSTAINED progress (STALL_PROGRESS_RESET_MS of continuous
         // advance): a stream that plays a few seconds and dies
@@ -2487,6 +2887,7 @@ class MainActivity : Activity() {
                 stallLastPos = pos
                 stallLastPosAt = now
             } else if (pos != stallLastPos) {
+                advanced = true
                 if (stallProgressSince == 0L) stallProgressSince = now
                 stallLastPos = pos
                 stallLastPosAt = now
@@ -2502,17 +2903,36 @@ class MainActivity : Activity() {
         } else {
             stallBufferingSince = 0L
         }
-        if (now < stallGraceUntil) return
+        if (now < stallGraceUntil) { stallHeartbeat("GRACE", p, advanced); return }
         // A recovery step gets a clean window to work in; escalate
         // only if progress has not resumed when it expires.
-        if (stallRecoveryAt != 0L && now - stallRecoveryAt < STALL_RECOVERY_WINDOW_MS) return
+        if (stallRecoveryAt != 0L && now - stallRecoveryAt < STALL_RECOVERY_WINDOW_MS) {
+            stallHeartbeat("RECOVERY-WINDOW", p, advanced)
+            return
+        }
+        // v2.1.14: STATE_ENDED was the one state NO defence watched.
+        // The resume net explicitly leaves ENDED to "the failover
+        // logic", but failover only ever ran from onPlayerError —
+        // a live playlist that simply closes (ENDLIST) reached ENDED
+        // and froze on its last frame forever, invisible to every
+        // defence. It is a stall; the ladder owns it now.
+        if (state == Player.STATE_ENDED) {
+            stallHeartbeat("STALL-ENDED", p, advanced)
+            plog("STALL", "player reached STATE_ENDED on a live channel — treating it as a stall")
+            stallProgressSince = 0L
+            fireStallRecovery()
+            return
+        }
         val readyStall = state == Player.STATE_READY && p.playWhenReady &&
             stallLastPos >= 0 && now - stallLastPosAt >= STALL_READY_MS
         val bufferStall = stallBufferingSince != 0L &&
             now - stallBufferingSince >= STALL_BUFFERING_MS
         if (readyStall || bufferStall) {
+            stallHeartbeat(if (readyStall) "STALL-READY" else "STALL-BUFFERING", p, advanced)
             stallProgressSince = 0L
             fireStallRecovery()
+        } else {
+            stallHeartbeat(if (advanced) "PROGRESS" else "WATCHING", p, advanced)
         }
     }
 
@@ -2522,6 +2942,8 @@ class MainActivity : Activity() {
     // stream changes (playChannel).
     private fun fireStallRecovery() {
         val p = player ?: return
+        plog("STALL", "recovery ladder step ${stallLadderStep + 1} firing " +
+            "(1=live-edge seek, 2=reload same server, 3=player rebuild, 4=failover)")
         when (stallLadderStep) {
             0 -> {
                 // (1) Jump to the live edge — cures a player that
@@ -2580,6 +3002,7 @@ class MainActivity : Activity() {
             cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
                 override fun onLost(network: Network) {
                     networkDown = true
+                    plog("NET", "onLost — networkDown=true (all recovery defences stand down until onAvailable)")
                     handler.post { showMessage("No internet, trying again…", 0) }
                 }
                 override fun onAvailable(network: Network) {
@@ -2605,7 +3028,10 @@ class MainActivity : Activity() {
                     handler.post {
                         hideMessage()
                         val pl = player
-                        if (wasDown || pl == null || pl.currentMediaItem == null) {
+                        val reload = wasDown || pl == null || pl.currentMediaItem == null
+                        plog("NET", "onAvailable wasDown=$wasDown — " +
+                            (if (reload) "reloading current channel" else "healthy stream left untouched"))
+                        if (reload) {
                             playChannel(currentIndex, currentUrlIdx)
                         }
                     }
@@ -2676,6 +3102,22 @@ class MainActivity : Activity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val down = event.action == KeyEvent.ACTION_DOWN
+        // Playback log (v2.1.14): record the arrival of the keys that
+        // can affect playback (media keys, OK, volume) with their
+        // timestamps — if the TV or CEC injects a PAUSE seconds after
+        // a channel starts, this line is the proof. First press only
+        // (repeatCount 0), so a held key cannot flood the ring.
+        if (down && event.repeatCount == 0) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE,
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_HEADSETHOOK,
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
+                KeyEvent.KEYCODE_NUMPAD_ENTER,
+                KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN,
+                KeyEvent.KEYCODE_VOLUME_MUTE ->
+                    plog("KEY", "down ${keyName(event.keyCode)} (${event.keyCode})")
+            }
+        }
         // Volume keys (v2.1.9): NEVER consumed by this app, in any state.
         // They go straight back to the framework untouched, so the TV's
         // own volume control always works — see resumeIfExternallyPaused()
@@ -2745,8 +3187,12 @@ class MainActivity : Activity() {
             return super.dispatchKeyEvent(event)
         }
         when (event.keyCode) {
-            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY,
-            KeyEvent.KEYCODE_MEDIA_PAUSE -> { if (down) togglePause(); return true }
+            // Media keys split by meaning (v2.1.14, see pausePlayback):
+            // PLAY can only resume and PAUSE can only pause, so a stray
+            // PLAY can never pause the channel; PLAY_PAUSE still toggles.
+            KeyEvent.KEYCODE_MEDIA_PLAY -> { if (down) resumeFromPause("MEDIA_PLAY key"); return true }
+            KeyEvent.KEYCODE_MEDIA_PAUSE -> { if (down) pausePlayback("MEDIA_PAUSE key"); return true }
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> { if (down) togglePause("MEDIA_PLAY_PAUSE key"); return true }
             KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_CHANNEL_UP -> { if (down) zap(-1); return true }
             KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_CHANNEL_DOWN -> { if (down) zap(1); return true }
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
@@ -2788,12 +3234,31 @@ class MainActivity : Activity() {
     override fun onStart() {
         super.onStart()
         activityStarted = true
+        plog("LIFE", "onStart (activityStarted=true)")
         if (!userPaused) player?.play()
     }
-    override fun onStop() { super.onStop(); activityStarted = false; player?.pause() }
+    override fun onStop() {
+        super.onStop()
+        plog("LIFE", "onStop — activityStarted=false, player.pause() (the app's only lifecycle pause)")
+        activityStarted = false
+        player?.pause()
+    }
+    // Log-only overrides (v2.1.14): they change nothing — they exist
+    // so the exported log shows the full lifecycle sequence around a
+    // freeze (a TV firmware that stops/starts the activity seconds
+    // after boot leaves its fingerprints here).
+    override fun onPause() {
+        super.onPause()
+        plog("LIFE", "onPause")
+    }
+    override fun onResume() {
+        super.onResume()
+        plog("LIFE", "onResume")
+    }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        plog("LIFE", "onWindowFocusChanged hasFocus=$hasFocus")
         // The system volume UI has just dismissed / focus is back: undo
         // any pause that churn caused (v2.1.9, see below).
         if (hasFocus) resumeIfExternallyPaused()
@@ -2831,13 +3296,33 @@ class MainActivity : Activity() {
     // too. ENDED stays with the failover logic.
     private fun resumeIfExternallyPaused() {
         val p = player ?: return
-        if (!activityStarted || userPaused || networkDown) return
-        if (p.currentMediaItem == null) return
-        if (!p.playWhenReady &&
-            (p.playbackState == Player.STATE_READY ||
-                p.playbackState == Player.STATE_BUFFERING ||
-                p.playbackState == Player.STATE_IDLE)) {
-            p.play()
+        // v2.1.14: never let a stale networkDown flag disarm this net
+        // (see correctStaleNetworkFlag).
+        correctStaleNetworkFlag("resume-net")
+        if (p.playWhenReady) { lastResumeOutcome = ""; return }
+        val state = p.playbackState
+        // Same guards, same healing as before — but the outcome is
+        // now LOGGED (deduped: an unchanged outcome is written once,
+        // so the 5 s watchdog backstop cannot flood the ring). If a
+        // freeze ever shows "BLOCKED userPaused=true" while nobody
+        // pressed pause, the KEY/PAUSE lines just above it in the log
+        // name the culprit.
+        val outcome: String = when {
+            !activityStarted -> "BLOCKED by activityStarted=false"
+            userPaused -> "BLOCKED by userPaused=true — the deliberate-pause " +
+                "flag is set; if nobody pressed pause, this is the trap"
+            networkDown -> "BLOCKED by networkDown=true"
+            p.currentMediaItem == null -> "BLOCKED — no media item loaded"
+            state == Player.STATE_READY || state == Player.STATE_BUFFERING ||
+                state == Player.STATE_IDLE -> {
+                    p.play()
+                    "HEALED in state ${playbackStateName(state)} — p.play() pressed"
+                }
+            else -> "BLOCKED — state ${playbackStateName(state)} is owned by the stall watchdog"
+        }
+        if (outcome != lastResumeOutcome) {
+            lastResumeOutcome = outcome
+            plog("RESUME", "playWhenReady=false, state=${playbackStateName(state)}: $outcome")
         }
     }
     override fun onDestroy() { super.onDestroy(); player?.release(); player = null }
