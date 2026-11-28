@@ -157,16 +157,21 @@ class MainActivity : Activity() {
     private var listVisible = false
     private var currentGroup = "Favourites"
     private var groupChannels: List<Channel> = emptyList()
+    // Top block (v2.1.18): in the ONE combined list the favourites
+    // occupy positions 1..favTopCount; the adapter reads this to
+    // render those rows in All Channels with the ★rank format.
+    // Set by refreshGroup for the Channels section; zero in every
+    // other display (the Favourites section, search results).
+    private var favTopCount = 0
     // The SECTION the PLAYING channel was reached through
     // ("Favourites" or SECTION_CHANNELS). Neither the OSD (the
     // readout always shows the channel-list number, v2.1.16) nor
     // digit jumps (positions always resolve in the channel list,
-    // v2.1.17) read it — the ONE thing that still starts from it
-    // is zapping, which steps from this section's slot of the
-    // playing channel (a favourite reached via Favourites steps
-    // from its Favourites slot, not its channel-list slot).
-    // Updated inside playChannel only — see its context rule
-    // there.
+    // v2.1.17) read it, and since v2.1.18 zapping walks the ONE
+    // combined list directly (each channel has exactly one slot),
+    // so nothing reads it for behaviour anymore — it is kept
+    // purely as the arrival record. Updated inside playChannel
+    // only — see its context rule there.
     private var playContextSection: String = SECTION_CHANNELS
 
     // Channel search (v2.1.7): a search state inside the list panel. While
@@ -195,14 +200,23 @@ class MainActivity : Activity() {
     // THE channel-list order (v2.1.16): ONE array of channel names
     // for the single plain channel list, saved from the Settings
     // "↕ Reorder channel list" editor (prefs key "listOrder_v1").
-    // effectiveChannels() below merges it over the raw list — saved
-    // names first, unlisted channels appended in m3u order — and
-    // that merged list is what the channel list displays, what the
-    // numbers count, what search follows and what zapping walks.
-    // effCache is that merged list, rebuilt whenever the channel
-    // list or the saved order changes.
+    // plainOrderChannels() below merges it over the raw list —
+    // saved names first, unlisted channels appended in m3u order.
+    //
+    // THE ONE LIST (v2.1.18): effectiveChannels() — the list the
+    // app displays, numbers, searches and zaps — is the favourites
+    // (in favOrder_v1 order) followed by the non-favourites in
+    // plain listOrder sequence. Each channel appears exactly once
+    // and its number is purely its position in that combined
+    // list: favourites are 1..favCount, the first non-favourite
+    // is favCount+1, and adding/removing a favourite re-flows the
+    // numbers below automatically. effCache is the combined list,
+    // plainCache the plain merge; invalidateOrderCache() clears
+    // both, and it is called wherever the channels, either saved
+    // order, or the favourites set/order change.
     private var listOrder: MutableList<String> = mutableListOf()
     private var effCache: List<Channel>? = null
+    private var plainCache: List<Channel>? = null
 
     // watchdog state
     private var activityStarted = false
@@ -848,19 +862,38 @@ class MainActivity : Activity() {
                 // number to type to reach it). All Channels and
                 // search rows: "<number>  <★ if favourite><name>
                 // (<tag>)". Favourites-section rows lead with the
-                // star instead — "★ <number>  <name> (<tag>)" — the
-                // star is that section's bullet marker (like the
-                // dot in a note app's checklist), and no
-                // Favourites-position number appears anywhere. The
+                // star instead — "★<number> - <name> (<tag>)" since
+                // v2.1.18 (the ★rank format described below; in
+                // v2.1.17 it was "★ <number>  <name> (<tag>)"). The
                 // tag is the channel's own type from the m3u group
                 // — permanent; only the number moves when the list
                 // is reordered.
+                //
+                // TOP BLOCK (v2.1.18): the combined list's first
+                // favTopCount rows ARE the favourites (positions
+                // 1..favTopCount), and in All Channels they read
+                // "★<pos> - <name> (<tag>)" — the ★rank IS the
+                // position number: the same number digits resolve
+                // and the readout shows. There is exactly one
+                // number space, so nothing can collide — position
+                // = digits, ★ = "this position is a favourite",
+                // shortcut = assigned keys. Below the block no
+                // favourites exist, so plain rows never carry a ★.
+                val topBlockRow = !searchActive && currentGroup == SECTION_CHANNELS &&
+                    position < favTopCount
                 val num = if (!searchActive && currentGroup == SECTION_CHANNELS) position + 1
                           else effectiveChannels().indexOf(ch) + 1
                 val star = if (favourites.contains(ch.name)) "★ " else ""
                 val tag = if (ch.group.isNotBlank()) " (${ch.group})" else ""
-                v.text = if (!searchActive && currentGroup == "Favourites") "★ $num  ${ch.name}$tag"
-                         else "$num.  $star${ch.name}$tag"
+                v.text = when {
+                    topBlockRow -> "★${position + 1} - ${ch.name}$tag"
+                    // Favourites-section rows (v2.1.18): the same
+                    // ★rank format — the number is the channel's
+                    // combined position (looked up above), which
+                    // for a favourite equals its favourites rank.
+                    !searchActive && currentGroup == "Favourites" -> "★$num - ${ch.name}$tag"
+                    else -> "$num.  $star${ch.name}$tag"
+                }
                 v.setTextColor(Color.WHITE)
                 v.textSize = 27f
                 v.setPadding(dp(14), dp(15), dp(14), dp(15))
@@ -1167,7 +1200,7 @@ class MainActivity : Activity() {
         prefs.edit().putString("listOrder_v1", listOrder.joinToString("\n")).apply()
     }
 
-    private fun invalidateOrderCache() { effCache = null }
+    private fun invalidateOrderCache() { effCache = null; plainCache = null }
 
     // One category's channels in its catOrder_v1 effective order:
     // his saved order first (names no longer in the category drop
@@ -1210,16 +1243,16 @@ class MainActivity : Activity() {
         return result
     }
 
-    // THE channel list (v2.1.16): every channel, in HIS single-list
-    // order — the saved listOrder_v1 names first (names no longer
-    // in the list drop out silently), then any channel not in the
-    // saved order appended in channels.m3u order, so a list update
-    // never loses his arrangement and new channels land at the
-    // end. The channel-list display, the row/OSD numbers, the
-    // digit jumps, search ordering, the favourites tail order and
-    // the start channel all read THIS — never the raw parsed list.
-    private fun effectiveChannels(): List<Channel> {
-        effCache?.let { return it }
+    // The plain merge (v2.1.16): every channel in HIS listOrder_v1
+    // sequence — the saved names first (names no longer in the
+    // list drop out silently), then any channel not in the saved
+    // order appended in channels.m3u order, so a list update never
+    // loses his arrangement and new channels land at the end.
+    // Since v2.1.18 this supplies the NON-FAVOURITE SEGMENT's
+    // order (and the favourites tail order) — the app-facing list
+    // is effectiveChannels() below.
+    private fun plainOrderChannels(): List<Channel> {
+        plainCache?.let { return it }
         val byName = channels.associateBy { it.name }
         val added = mutableSetOf<String>()
         val result = mutableListOf<Channel>()
@@ -1228,6 +1261,30 @@ class MainActivity : Activity() {
             if (ch != null && added.add(name)) result.add(ch)
         }
         for (ch in channels) if (added.add(ch.name)) result.add(ch)
+        plainCache = result
+        return result
+    }
+
+    // THE channel list (v2.1.18): ONE combined list — the
+    // favourites first, in favOrder_v1 order (the exact
+    // orderedFavouriteChannels() computation), then every
+    // non-favourite in plain listOrder sequence (favourites
+    // filtered out of that segment). Each channel appears exactly
+    // once, and its number is purely its position here: the
+    // channel-list display, the row/OSD numbers, the digit jumps,
+    // search ordering and the zap walk all read THIS — never the
+    // raw parsed list. A newly favourited channel leaves its
+    // plain slot and joins the end of the top block (per
+    // favOrder); an unfavourited one re-enters the segment at its
+    // listOrder position. Migration from v2.1.17 is automatic —
+    // the same two prefs keys, read by this rule; no new keys.
+    private fun effectiveChannels(): List<Channel> {
+        effCache?.let { return it }
+        val favs = orderedFavouriteChannels()
+        val favNames = favs.map { it.name }.toSet()
+        val result = mutableListOf<Channel>()
+        result.addAll(favs)
+        for (ch in plainOrderChannels()) if (ch.name !in favNames) result.add(ch)
         effCache = result
         return result
     }
@@ -1614,6 +1671,10 @@ class MainActivity : Activity() {
         prefs.edit().putStringSet("favs", HashSet(favourites)).apply()
         favOrder = newOrder.filter { it in validNames }.distinct().toMutableList()
         persistFavOrder()
+        // v2.1.18: the restored favourites set/order rebuild the
+        // combined list's top block — invalidate unconditionally
+        // (the listOrder branch below invalidates again, harmlessly).
+        invalidateOrderCache()
         shortcuts.clear()
         for ((num, name) in newShortcuts) if (name in validNames) shortcuts[num] = name
         persistShortcuts()
@@ -1666,8 +1727,10 @@ class MainActivity : Activity() {
             if (ch != null && favourites.contains(name) && added.add(name)) result.add(ch)
         }
         // The not-yet-ordered tail follows the ordered pipeline
-        // (v2.1.13) rather than the raw list.
-        for (ch in effectiveChannels()) {
+        // (v2.1.13) rather than the raw list. Since v2.1.18 that
+        // is the PLAIN pipeline: the combined effectiveChannels()
+        // is built FROM this function, so it cannot be read here.
+        for (ch in plainOrderChannels()) {
             if (favourites.contains(ch.name) && added.add(ch.name)) result.add(ch)
         }
         return result
@@ -1962,6 +2025,9 @@ class MainActivity : Activity() {
                 favourites.removeAll(removedNames)
                 prefs.edit().putStringSet("favs", HashSet(favourites)).apply()
             }
+            // v2.1.18: favOrder and the favourites set both feed
+            // the combined list's top block — invalidate its cache.
+            invalidateOrderCache()
             settingsStatus.text = ""
             // If the editor was opened from the Favourites section
             // (hold-OK there), refresh that list so the new
@@ -1970,21 +2036,39 @@ class MainActivity : Activity() {
         }
     }
 
-    // Channel-list order editor entry (v2.1.16): the same
-    // grab-and-move editor, over the ONE channel list, without
+    // Channel-list order editor entry (v2.1.16; segment-only
+    // since v2.1.18): the same grab-and-move editor, without
     // delete (channels are never deleted — the list owns
-    // membership; this editor only arranges). No category picker:
-    // there are no category sections anymore. Save persists
-    // listOrder_v1 and every consumer of the channel list follows
-    // at once.
+    // membership; this editor only arranges), over the
+    // NON-FAVOURITE SEGMENT of the combined list — the top block
+    // belongs to the favourites editor. Rows show their TRUE
+    // combined positions (favCount + segment index, via the
+    // editor's numberOffset), so what he sees is what he gets.
+    // Save merges the edited segment back into listOrder_v1:
+    // favourites keep their stored slots and the non-favourite
+    // slots are refilled in the edited order, with any segment
+    // names missing from the stored order appended — since
+    // effectiveChannels() filters favourites out of the stored
+    // sequence, only the segment's relative order matters, and
+    // the merged stored order reproduces the edited segment
+    // exactly. Every consumer of the channel list follows at once.
     private fun showChannelListOrderEditor() {
-        val names = effectiveChannels().map { it.name }
+        val favCount = orderedFavouriteChannels().size
+        val names = plainOrderChannels()
+            .filter { !favourites.contains(it.name) }.map { it.name }
         if (names.isEmpty()) {
-            settingsStatus.text = "No channels to reorder yet."
+            settingsStatus.text = if (channels.isEmpty()) "No channels to reorder yet."
+                else "Every channel is a favourite — nothing below the top block to reorder."
             return
         }
-        showOrderEditor("Reorder channel list", names, allowDelete = false) { saved ->
-            listOrder = saved.toMutableList()
+        showOrderEditor("Reorder channel list", names, allowDelete = false,
+            numberOffset = favCount) { saved ->
+            val segIter = saved.iterator()
+            val merged = listOrder.map { name ->
+                if (favourites.contains(name) || !segIter.hasNext()) name else segIter.next()
+            }.toMutableList()
+            for (n in saved) if (n !in merged) merged.add(n)
+            listOrder = merged
             persistListOrder()
             invalidateOrderCache()
             settingsStatus.text = ""
@@ -1996,8 +2080,14 @@ class MainActivity : Activity() {
     // in v2.1.10/v2.1.11, generalized in v2.1.13 for per-category
     // channel order). Works on a COPY of initialNames; only Save
     // hands the result to onSave — Cancel/Back discards it.
+    // numberOffset (v2.1.18): rows display position + 1 +
+    // numberOffset — the channel-list editor passes the favourites
+    // count so its segment rows show their true combined
+    // positions; the favourites editor passes 0 (its rows ARE
+    // combined positions 1..K).
     private fun showOrderEditor(title: String, initialNames: List<String>,
-                                allowDelete: Boolean, onSave: (List<String>) -> Unit) {
+                                allowDelete: Boolean, numberOffset: Int = 0,
+                                onSave: (List<String>) -> Unit) {
         val working = initialNames.toMutableList()
         val accent = Color.parseColor("#42A5F5")
         // Grab state: grabbedPos < 0 = nothing held. grabbedFrom is
@@ -2031,7 +2121,7 @@ class MainActivity : Activity() {
                     plainTextColor = tv.currentTextColor
                     plainBgState = tv.background?.constantState
                 }
-                tv.text = "${pos + 1}.   ${working[pos]}"
+                tv.text = "${pos + 1 + numberOffset}.   ${working[pos]}"
                 if (pos == grabbedPos) {
                     tv.setBackgroundColor(accent)
                     tv.setTextColor(Color.WHITE)
@@ -2507,19 +2597,26 @@ class MainActivity : Activity() {
     private fun showList() {
         if (channels.isEmpty()) return
         listVisible = true
-        // v2.1.8: Favourites is the app's home section. Whenever the list
-        // is opened fresh (cold start, or reopened from fullscreen) it
-        // lands on Favourites first — that is where the daily channels
-        // live. refreshGroup(selectCurrent = true) selects the playing
-        // channel's row if it is a favourite, else the first favourite.
-        // While the list stays open, Left/Right navigation is untouched:
-        // the default applies only at the moment the list is (re)opened.
-        // This supersedes the v2.1.3 "open at the playing channel's
-        // category" default ONLY when Favourites is non-empty; with no
-        // favourites yet, the fallback is the channel list — since
-        // v2.1.16 it is the only other section there is.
-        currentGroup = if (favourites.isNotEmpty()) "Favourites" else SECTION_CHANNELS
-        refreshGroup(selectCurrent = true)
+        // v2.1.18: whenever the list is opened fresh (cold start, or
+        // reopened from fullscreen) it lands on All Channels, AT
+        // THE TOP OF THE COMBINED LIST — selection on position 1
+        // (★1, the first favourite), so the daily channels are the
+        // first thing seen and no section switch is needed to
+        // reach them ("the app will always stay at that top
+        // position"). This supersedes the v2.1.8 "open on the
+        // Favourites section" default; the Favourites SECTION
+        // itself is unchanged — one Left/Right step away, and the
+        // colour buttons still jump straight to it
+        // (goToFavourites). With no favourites there is no top
+        // block and the open is the old channel-list fallback:
+        // refreshGroup(selectCurrent = true) selects the playing
+        // channel's row, else the first row. While the list stays
+        // open, Left/Right navigation is untouched: the default
+        // applies only at the moment the list is (re)opened.
+        currentGroup = SECTION_CHANNELS
+        val hasTopBlock = orderedFavouriteChannels().isNotEmpty()
+        refreshGroup(selectCurrent = !hasTopBlock)
+        if (hasTopBlock) listView.setSelection(0)
         panel.visibility = View.VISIBLE
         listView.requestFocus()
     }
@@ -2533,6 +2630,14 @@ class MainActivity : Activity() {
 
     private fun refreshGroup(selectCurrent: Boolean) {
         groupChannels = channelsInGroup(currentGroup)
+        // Top block size (v2.1.18): how many leading rows of the
+        // ONE combined list are favourites — the adapter renders
+        // those with the ★rank format. Only All Channels has the
+        // block display; the Favourites section formats its own
+        // rows and search has none. (groupChannels here is simply
+        // the section's channels, as before: for All Channels that
+        // IS the combined list, each channel exactly once.)
+        favTopCount = if (currentGroup == SECTION_CHANNELS) orderedFavouriteChannels().size else 0
         if (currentGroup == "Favourites" && groupChannels.isEmpty()) {
             groupTitle.text = "Favourites  (none yet — hold OK on a channel to add)"
         } else {
@@ -2596,6 +2701,11 @@ class MainActivity : Activity() {
     private fun toggleFavourite(ch: Channel) {
         if (favourites.contains(ch.name)) favourites.remove(ch.name) else favourites.add(ch.name)
         prefs.edit().putStringSet("favs", favourites).apply()
+        // v2.1.18: the favourites set feeds the combined list —
+        // the channel moves between the top block and the plain
+        // segment, so the cached order is stale the moment this
+        // changes.
+        invalidateOrderCache()
         // In search mode the results stay on screen (only the ★ changes);
         // otherwise the current category list is refreshed as before.
         if (searchActive) refreshSearchResults(keepSelection = true)
@@ -2635,7 +2745,7 @@ class MainActivity : Activity() {
     }
 
     // Search-trigger entry: if the list is closed it opens the normal
-    // way first (v2.1.8 default section: Favourites when non-empty),
+    // way first (v2.1.18 default: All Channels, at the top),
     // and THEN focus lands on the search box at the top. If the list is
     // already open, the trigger just moves focus up to the box. The box
     // text/filter is left exactly as it was.
@@ -2691,6 +2801,7 @@ class MainActivity : Activity() {
         // one list, in his order — search spans all channels.
         val results = effectiveChannels().filter { it.name.contains(q, ignoreCase = true) }
         val prevPos = listView.selectedItemPosition
+        favTopCount = 0  // search rows carry no top-block format (v2.1.18)
         groupChannels = results
         groupTitle.text = when {
             results.isEmpty() -> "Search — nothing found"
@@ -2736,8 +2847,9 @@ class MainActivity : Activity() {
         // section; a reload of the SAME channel (next-server
         // failover, stall-ladder reload, player rebuild, network
         // reload) keeps the section the channel was reached
-        // through. Only the zap starting slot reads this — the
-        // OSD number always comes from the channel list (see the
+        // through. Since v2.1.18 nothing reads this for behaviour
+        // (zapping walks the combined list directly) — the OSD
+        // number always comes from the channel list (see the
         // readout below), and digit jumps resolve there too
         // (v2.1.17). Computed before currentIndex moves.
         if (contextSection != null) playContextSection = contextSection
@@ -2812,34 +2924,24 @@ class MainActivity : Activity() {
 
     private fun zap(delta: Int) {
         if (channels.isEmpty()) return
-        // Zapping sequence (v2.1.16): the Favourites section in
-        // favourites order, followed by the whole channel list
-        // 1..N, wrapping — the flattened walk of the two sections,
-        // exactly as the list presents them (the closest
-        // preservation of the old flattened category walk). A
-        // favourite therefore appears twice in a full cycle — its
-        // Favourites slot and its channel-list slot; which slot a
-        // step starts from is the section the playing channel was
-        // reached through, and the slot landed on becomes the new
-        // arrival section.
-        val favs = orderedFavouriteChannels()
+        // Zapping sequence (v2.1.18): the ONE combined list, in
+        // order, wrapping — the favourites block first (it IS the
+        // top of the list), then the non-favourites in list order,
+        // each channel exactly once. This replaces the v2.1.16/17
+        // flattened two-section walk (favourites ++ whole list),
+        // in which a favourite appeared twice in a full cycle.
+        // The arrival-section record is still updated truthfully
+        // (top block = Favourites), though nothing reads it for
+        // behaviour anymore — digits, the OSD and this walk all
+        // read the combined list directly.
         val list = effectiveChannels()
         if (list.isEmpty()) return
-        val seq = favs + list
         val cur = channels.getOrNull(currentIndex) ?: return
-        var from = -1
-        if (playContextSection == "Favourites") {
-            val fp = favs.indexOf(cur)
-            if (fp >= 0) from = fp
-        }
-        if (from < 0) {
-            val lp = list.indexOf(cur)
-            from = if (lp >= 0) favs.size + lp else 0
-        }
-        val to = (from + delta + seq.size) % seq.size
-        val next = seq[to]
-        playChannel(channels.indexOf(next), 0,
-            contextSection = if (to < favs.size) "Favourites" else SECTION_CHANNELS)
+        val from = list.indexOf(cur)
+        if (from < 0) return
+        val to = ((from + delta) % list.size + list.size) % list.size
+        playChannel(channels.indexOf(list[to]), 0,
+            contextSection = if (to < orderedFavouriteChannels().size) "Favourites" else SECTION_CHANNELS)
     }
 
     // Pause like YouTube live: pause freezes the picture; resume jumps to
@@ -3276,6 +3378,9 @@ class MainActivity : Activity() {
     // All Channels section with the jumped-to channel's row
     // selected and focused, because that is the list the number
     // belongs to (v2.1.17). Fullscreen jumps never see this.
+    // (v2.1.18: in the ONE combined list the jumped-to channel has
+    // exactly one row, so selectCurrent lands on the number's own
+    // row — no adjustment needed.)
     private fun showDigitJumpInList() {
         if (!listVisible) return
         resetSearch()
