@@ -1092,15 +1092,20 @@ class MainActivity : Activity() {
     private fun showList() {
         if (channels.isEmpty()) return
         listVisible = true
-        // The list opens where the viewer currently is: the category of the
-        // channel playing right now (its type group in the main ordering),
-        // with that channel selected and scrolled into view.
-        // Being a favourite does NOT pull the list to the Favourites section
-        // (that was v2.1 behaviour and it annoyed Pranto while zapping —
-        // every reopen dumped him back on Favourites). Favourites stays one
-        // Left/Right or ◀ ▶ step away, first in the group order.
+        // v2.1.8: Favourites is the app's home section. Whenever the list
+        // is opened fresh (cold start, or reopened from fullscreen) it
+        // lands on Favourites first — that is where the daily channels
+        // live. refreshGroup(selectCurrent = true) selects the playing
+        // channel's row if it is a favourite, else the first favourite.
+        // While the list stays open, Left/Right navigation is untouched:
+        // the default applies only at the moment the list is (re)opened.
+        // This supersedes the v2.1.3 "open at the playing channel's
+        // category" default ONLY when Favourites is non-empty; with no
+        // favourites yet, that older behaviour is the fallback so a fresh
+        // install still opens on the playing channel's section.
         val curGroup = channels.getOrNull(currentIndex)?.group
         currentGroup = when {
+            favourites.isNotEmpty() -> "Favourites"
             curGroup != null && availableGroups().contains(curGroup) -> curGroup
             availableGroups().isNotEmpty() -> availableGroups().first()
             else -> "Favourites"
@@ -1221,10 +1226,10 @@ class MainActivity : Activity() {
     }
 
     // Search-trigger entry: if the list is closed it opens the normal
-    // way first (current category, current channel), and THEN focus
-    // lands on the search box at the top. If the list is already open,
-    // the trigger just moves focus up to the box. The box text/filter
-    // is left exactly as it was.
+    // way first (v2.1.8 default section: Favourites when non-empty),
+    // and THEN focus lands on the search box at the top. If the list is
+    // already open, the trigger just moves focus up to the box. The box
+    // text/filter is left exactly as it was.
     private fun onSearchTrigger() {
         if (channels.isEmpty()) return
         if (!listVisible) showList()
